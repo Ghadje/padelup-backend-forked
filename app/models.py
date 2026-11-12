@@ -578,10 +578,11 @@ class Match(models.Model):
 
             # 2. Send in-app notification + FCM push
             try:
+                msg = f'Votre match "{self.title}" est terminé ! Donnez votre avis et notez les participants.' if self.title else f"Le match du {(timezone.localtime(self.date_time) if timezone.is_aware(self.date_time) else self.date_time).strftime('%d/%m')} est terminé ! Donnez votre avis et notez les participants."
                 create_notification(
                     user=user,
                     notification_type='match_ended',
-                    message=f"Le match du {(timezone.localtime(self.date_time) if timezone.is_aware(self.date_time) else self.date_time).strftime('%d/%m')} est terminé ! Donnez votre avis et notez les participants.",
+                    message=msg,
                     match=self,
                     target='mobile',
                     title="PadelUp - Match terminé",
