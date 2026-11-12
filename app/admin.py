@@ -5,7 +5,7 @@ from .models import (
     Profile, Club, Court, Booking, Match, MatchParticipant, MatchMessage, MatchComment,
     Rating, CourtRating, Notification, DeviceToken, PlayerStats, CommunityPost, PostReply,
     CommunityGroup, FriendRequest, Friendship, PrivateMessage, BlockedUser, SavedClub,
-    EmailVerificationCode
+    EmailVerificationCode, AppVersion
 )
 
 
@@ -199,3 +199,12 @@ class EmailVerificationCodeAdmin(admin.ModelAdmin):
     list_filter = ['is_used', 'created_at']
     search_fields = ['user__username', 'user__email', 'code']
     date_hierarchy = 'created_at'
+
+
+@admin.register(AppVersion)
+class AppVersionAdmin(admin.ModelAdmin):
+    list_display = ['platform', 'min_version', 'latest_version', 'force_update', 'is_active', 'updated_at']
+    list_editable = ['min_version', 'latest_version', 'force_update', 'is_active']
+    list_filter = ['platform', 'force_update', 'is_active']
+    search_fields = ['platform', 'min_version', 'latest_version', 'update_title', 'update_message']
+    readonly_fields = ['created_at', 'updated_at']

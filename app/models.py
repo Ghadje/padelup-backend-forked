@@ -1174,6 +1174,76 @@ class PasswordChangeAttempt(models.Model):
     def __str__(self):
         return f"Password change attempt for {self.user.username} at {self.created_at}"
 
+
+class AppVersion(models.Model):
+    """Configuration for mobile app versions, minimum supported version, and update enforcement"""
+    PLATFORM_CHOICES = [
+        ('all', 'Toutes plateformes'),
+        ('android', 'Android'),
+        ('ios', 'iOS'),
+    ]
+
+    platform = models.CharField(max_length=10, choices=PLATFORM_CHOICES, default='all', unique=True)
+    min_version = models.CharField(
+        max_length=20,
+        default='1.0.4',
+        help_text="Version minimale obligatoire. Si la version de l'application mobile est inférieure, une mise à jour bloquante est requise."
+    )
+    latest_version = models.CharField(
+        max_length=20,
+        default='1.0.4',
+        help_text="Dernière version disponible en production."
+    )
+    store_url_android = models.URLField(
+        max_length=500,
+        default='https://play.google.com/store/apps/details?id=com.padelup.app'
+    )
+    store_url_ios = models.URLField(
+        max_length=500,
+        default='https://apps.apple.com/app/id123456789'
+    )
+    force_update = models.BooleanField(
+        default=True,
+        help_text="Forcer le blocage de l'application si la version est inférieure à min_version"
+    )
+    update_title = models.CharField(
+        max_length=200,
+        default='Mise à jour requise'
+    )
+    update_message = models.TextField(
+        default="Une nouvelle version de PadelUp est disponible. Veuillez mettre à jour l'application pour continuer à l'utiliser."
+    )
+    is_active = models.BooleanField(default=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "Configuration Version App"
+        verbose_name_plural = "Configuration Versions App"
+
+    def __str__(self):
+        return f"AppVersion ({self.platform}): min={self.min_version}, latest={self.latest_version}"
+
+    @classmethod
+    def get_config(cls, platform='all'):
+        config = cls.objects.filter(platform=platform, is_active=True).first()
+        if not config and platform != 'all':
+            config = cls.objects.filter(platform='all', is_active=True).first()
+        if not config:
+            config, _ = cls.objects.get_or_create(
+                platform='all',
+                defaults={
+                    'min_version': '1.0.4',
+                    'latest_version': '1.0.4',
+                    'store_url_android': 'https://play.google.com/store/apps/details?id=com.padelup.app',
+                    'store_url_ios': 'https://apps.apple.com/app/id123456789',
+                    'force_update': True,
+                    'update_title': 'Mise à jour requise',
+                    'update_message': "Une nouvelle version de PadelUp est disponible. Veuillez mettre à jour l'application pour continuer à l'utiliser.",
+                }
+            )
+        return config
+
 from django.dispatch import receiver
 
 @receiver(post_save, sender=User)

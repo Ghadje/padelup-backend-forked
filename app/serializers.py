@@ -432,6 +432,21 @@ class MatchSerializer(serializers.ModelSerializer):
             return end_time.time()
         return None
 
+    def validate_date_time(self, value):
+        """Ensure match date and time is in the future"""
+        if value:
+            from datetime import timedelta
+            now = timezone.now()
+            target_dt = value
+            if not timezone.is_aware(target_dt):
+                target_dt = timezone.make_aware(target_dt)
+            # Allow a 60-second buffer for network and form submission latency
+            if target_dt < (now - timedelta(seconds=60)):
+                # If updating an existing match without changing its date_time, allow it
+                if not self.instance or self.instance.date_time != value:
+                    raise serializers.ValidationError("La date et l'heure du match ne peuvent pas être dans le passé.")
+        return value
+
     def create(self, validated_data):
         match = super().create(validated_data)
         # Automatically add organizer as confirmed participant

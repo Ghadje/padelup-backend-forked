@@ -3600,3 +3600,130 @@ class SavedClubView(APIView):
             return Response({'message': 'Club retiré des favoris'}, status=status.HTTP_200_OK)
         except SavedClub.DoesNotExist:
             return Response({'error': 'Club non enregistré dans les favoris'}, status=status.HTTP_404_NOT_FOUND)
+
+
+# ============================================================================
+# APP VERSION & UPDATE MANAGEMENT APIs
+# ============================================================================
+class AppVersionView(APIView):
+    """
+    Public GET: Check mobile app version against minimum required and latest version.
+    Authenticated (Admin) PUT/POST: Update version requirements from Dashboard / Admin.
+    """
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        from .models import AppVersion
+
+        platform = request.query_params.get('platform', 'all').lower()
+        if platform not in ['android', 'ios', 'all']:
+            platform = 'all'
+
+        client_version = request.query_params.get('version', '').strip()
+
+        config = AppVersion.get_config(platform=platform)
+
+        # Helper to compare semantic versions: -1 if v1 < v2, 0 if v1 == v2, 1 if v1 > v2
+        def compare_versions(v1, v2):
+            v1_clean = v1.split('+')[0].strip() if v1 else '0.0.0'
+            v2_clean = v2.split('+')[0].strip() if v2 else '0.0.0'
+            parts1 = [int(p) if p.isdigit() else 0 for p in v1_clean.split('.')]
+            parts2 = [int(p) if p.isdigit() else 0 for p in v2_clean.split('.')]
+            while len(parts1) < 3:
+                parts1.append(0)
+            while len(parts2) < 3:
+                parts2.append(0)
+            for p1, p2 in zip(parts1, parts2):
+                if p1 < p2:
+                    return -1
+                elif p1 > p2:
+                    return 1
+            return 0
+
+        is_update_required = False
+        is_update_available = False
+
+        if client_version:
+            # If client version is strictly lower than min_version and force_update is on
+            if compare_versions(client_version, config.min_version) < 0 and config.force_update:
+                is_update_required = True
+                is_update_available = True
+            elif compare_versions(client_version, config.latest_version) < 0:
+                is_update_available = True
+
+        store_url = config.store_url_ios if platform == 'ios' else config.store_url_android
+
+        return Response({
+            'platform': config.platform,
+            'min_version': config.min_version,
+            'latest_version': config.latest_version,
+            'current_version': client_version or None,
+            'is_update_required': is_update_required,
+            'is_update_available': is_update_available,
+            'force_update': config.force_update,
+            'store_url': store_url,
+            'store_url_android': config.store_url_android,
+            'store_url_ios': config.store_url_ios,
+            'title': config.update_title,
+            'message': config.update_message,
+            'updated_at': config.updated_at,
+        }, status=status.HTTP_200_OK)
+
+    def put(self, request):
+        return self._update_config(request)
+
+    def post(self, request):
+        return self._update_config(request)
+
+    def _update_config(self, request):
+        if not request.user.is_authenticated:
+            return Response({'error': 'Authentification requise'}, status=status.HTTP_401_UNAUTHORIZED)
+
+        # Allow admin/staff or admin user
+        if not (request.user.is_staff or is_admin_user(request.user)):
+            return Response({'error': 'Permission refusée. Seul un administrateur peut modifier la version de l\'application.'}, status=status.HTTP_403_FORBIDDEN)
+
+        from .models import AppVersion
+
+        platform = request.data.get('platform', 'all').lower()
+        if platform not in ['android', 'ios', 'all']:
+            platform = 'all'
+
+        config = AppVersion.get_config(platform=platform)
+
+        if 'min_version' in request.data:
+            config.min_version = str(request.data['min_version']).strip()
+        if 'latest_version' in request.data:
+            config.latest_version = str(request.data['latest_version']).strip()
+        if 'store_url_android' in request.data:
+            config.store_url_android = str(request.data['store_url_android']).strip()
+        if 'store_url_ios' in request.data:
+            config.store_url_ios = str(request.data['store_url_ios']).strip()
+        if 'force_update' in request.data:
+            val = request.data['force_update']
+            config.force_update = (val is True or str(val).lower() in ['true', '1'])
+        if 'update_title' in request.data:
+            config.update_title = str(request.data['update_title']).strip()
+        if 'update_message' in request.data:
+            config.update_message = str(request.data['update_message']).strip()
+        if 'is_active' in request.data:
+            val = request.data['is_active']
+            config.is_active = (val is True or str(val).lower() in ['true', '1'])
+
+        config.save()
+
+        store_url = config.store_url_ios if platform == 'ios' else config.store_url_android
+
+        return Response({
+            'message': 'Configuration de version mise à jour avec succès',
+            'platform': config.platform,
+            'min_version': config.min_version,
+            'latest_version': config.latest_version,
+            'force_update': config.force_update,
+            'store_url': store_url,
+            'store_url_android': config.store_url_android,
+            'store_url_ios': config.store_url_ios,
+            'title': config.update_title,
+            'message_text': config.update_message,
+            'updated_at': config.updated_at,
+        }, status=status.HTTP_200_OK)

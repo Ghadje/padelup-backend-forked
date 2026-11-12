@@ -79,6 +79,8 @@ from .views import (
 
     # Saved Clubs
     SavedClubView,
+    # App Version
+    AppVersionView,
 )
 
 app_name = 'app'
@@ -193,6 +195,11 @@ urlpatterns = [
     # SAVED CLUBS ENDPOINTS
     # ============================================================================
     path('saved-clubs/', SavedClubView.as_view(), name='saved_clubs'),
+
+    # ============================================================================
+    # APP VERSION & UPDATE ENFORCEMENT ENDPOINTS
+    # ============================================================================
+    path('app-version/', AppVersionView.as_view(), name='app_version'),
 ]
 
 if settings.DEBUG:
