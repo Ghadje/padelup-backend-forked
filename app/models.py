@@ -568,6 +568,10 @@ class Match(models.Model):
         for p in participants:
             users_to_notify.add(p.user)
 
+        # Organizer played alone: nobody to rate, they win by default
+        # (see _check_and_set_solo_creator_winner).
+        is_solo = users_to_notify == {self.organizer}
+
         for user in users_to_notify:
             # 1. Send match ended email
             try:
@@ -578,7 +582,11 @@ class Match(models.Model):
 
             # 2. Send in-app notification + FCM push
             try:
-                msg = f'Votre match "{self.title}" est terminé ! Donnez votre avis et notez les participants.' if self.title else f"Le match du {(timezone.localtime(self.date_time) if timezone.is_aware(self.date_time) else self.date_time).strftime('%d/%m')} est terminé ! Donnez votre avis et notez les participants."
+                match_label = f'Votre match "{self.title}"' if self.title else f"Le match du {(timezone.localtime(self.date_time) if timezone.is_aware(self.date_time) else self.date_time).strftime('%d/%m')}"
+                if is_solo:
+                    msg = f"{match_label} est terminé. Vous étiez le seul joueur : la victoire vous revient par défaut !"
+                else:
+                    msg = f"{match_label} est terminé ! Donnez votre avis et notez les participants."
                 create_notification(
                     user=user,
                     notification_type='match_ended',

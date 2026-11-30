@@ -172,12 +172,12 @@ class RegisterVerifyView(APIView):
         code = request.data.get('code', '').strip()
 
         if not email or not code:
-            return Response({'error': 'Email et code requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez indiquer votre adresse e-mail et le code de confirmation.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             user = User.objects.get(email__iexact=email)
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Aucun compte ne correspond à cette adresse e-mail.'}, status=status.HTTP_404_NOT_FOUND)
 
         # Retrieve the latest unused verification code within the last 24 hours
         verification_code = EmailVerificationCode.objects.filter(
@@ -188,7 +188,7 @@ class RegisterVerifyView(APIView):
         ).first()
 
         if not verification_code:
-            return Response({'error': 'Code de confirmation invalide ou expiré'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Ce code est incorrect ou a expiré. Vérifiez votre e-mail ou demandez un nouveau code.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Activate user
         user.is_active = True
@@ -211,7 +211,7 @@ class RegisterVerifyView(APIView):
             'user': UserSerializer(user).data,
             'profile': ProfileSerializer(user.profile).data if hasattr(user, 'profile') else None,
             'token': token.key,
-            'message': 'Inscription validée avec succès'
+            'message': 'Votre inscription est confirmée. Bienvenue sur PadelUp !'
         }, status=status.HTTP_200_OK)
 
 
@@ -222,13 +222,13 @@ class RegisterResendCodeView(APIView):
     def post(self, request):
         email = request.data.get('email', '').strip()
         if not email:
-            return Response({'error': 'Email requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez indiquer votre adresse e-mail.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             # Only resend code for inactive users
             user = User.objects.get(email__iexact=email)
             if user.is_active:
-                return Response({'error': 'Ce compte est déjà activé'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Ce compte est déjà activé. Vous pouvez vous connecter.'}, status=status.HTTP_400_BAD_REQUEST)
         except User.DoesNotExist:
             # Security: return success even if email doesn't exist, to not leak emails
             return Response({'message': 'Un code de confirmation a été envoyé à votre e-mail.'})
@@ -288,7 +288,7 @@ class LoginView(APIView):
                     'user': UserSerializer(user).data,
                     'profile': ProfileSerializer(user.profile).data if hasattr(user, 'profile') else None,
                     'token': token.key,
-                    'message': 'Connexion réussie'
+                    'message': 'Connexion réussie.'
                 }, status=status.HTTP_200_OK)
 
             # Detailed error explanation
@@ -307,7 +307,7 @@ class GoogleLoginView(APIView):
     def post(self, request):
         id_token = request.data.get('id_token')
         if not id_token:
-            return Response({'error': 'id_token requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'La connexion avec Google n\'a pas abouti. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Verify token with Google's tokeninfo endpoint
         try:
@@ -316,7 +316,7 @@ class GoogleLoginView(APIView):
                 timeout=10
             )
             if resp.status_code != 200:
-                return Response({'error': 'Token Google invalide'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Impossible de vérifier votre compte Google. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
             payload = resp.json()
             email = payload.get('email')
@@ -325,7 +325,7 @@ class GoogleLoginView(APIView):
             picture = payload.get('picture', '')
 
             if not email:
-                return Response({'error': 'Pas d\'email associé à ce compte Google'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Aucune adresse e-mail n\'est associée à ce compte Google.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Find or create user
             is_new_user = False
@@ -384,12 +384,12 @@ class GoogleLoginView(APIView):
                 'profile': ProfileSerializer(profile).data,
                 'token': token.key,
                 'is_new_user': is_new_user,
-                'message': 'Connexion Google réussie'
+                'message': 'Connexion avec Google réussie.'
             }, status=status.HTTP_200_OK)
 
         except Exception as e:
             logger.error(f"Google Login error: {e}\n{traceback.format_exc()}")
-            return Response({'error': f'Erreur de connexion Google: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response({'error': "Impossible de vous connecter avec Google pour le moment. Veuillez réessayer."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class AppleLoginView(APIView):
@@ -399,7 +399,7 @@ class AppleLoginView(APIView):
     def post(self, request):
         identity_token = request.data.get('identity_token')
         if not identity_token:
-            return Response({'error': 'identity_token requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'La connexion avec Apple n\'a pas abouti. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             import os
@@ -434,7 +434,7 @@ class AppleLoginView(APIView):
             family_name = request.data.get('last_name') or ''
 
             if not apple_sub:
-                return Response({'error': 'Token Apple invalide: identifiant utilisateur manquant'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Impossible de vérifier votre compte Apple. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Find or create user
             is_new_user = False
@@ -498,15 +498,15 @@ class AppleLoginView(APIView):
                 'profile': ProfileSerializer(profile).data,
                 'token': token.key,
                 'is_new_user': is_new_user,
-                'message': 'Connexion Apple réussie'
+                'message': 'Connexion avec Apple réussie.'
             }, status=status.HTTP_200_OK)
 
         except jwt.PyJWTError as e:
             logger.error(f"Apple JWT verification failed: {e}\n{traceback.format_exc()}")
-            return Response({'error': f'Jeton Apple invalide ou expiré: {str(e)}'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': "Votre connexion Apple a expiré ou n'est plus valide. Veuillez réessayer."}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             logger.error(f"Apple Login error: {e}\n{traceback.format_exc()}")
-            return Response({'error': f'Erreur de connexion Apple: {str(e)}'}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response({'error': "Impossible de vous connecter avec Apple pour le moment. Veuillez réessayer."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 class LogoutView(APIView):
@@ -520,7 +520,7 @@ class LogoutView(APIView):
         except:
             pass
         logout(request)
-        return Response({'message': 'Déconnexion réussie'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Déconnexion réussie.'}, status=status.HTTP_200_OK)
 
 
 class PasswordResetRequestView(APIView):
@@ -530,13 +530,13 @@ class PasswordResetRequestView(APIView):
     def post(self, request):
         email = request.data.get('email', '').strip()
         if not email:
-            return Response({'detail': 'Email requis', 'error': 'Email requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'Veuillez indiquer votre adresse e-mail.', 'error': 'Veuillez indiquer votre adresse e-mail.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             user = User.objects.get(email__iexact=email)
         except User.DoesNotExist:
             # Return success even if email doesn't exist (security: don't reveal accounts)
-            return Response({'message': 'Si un compte existe avec cet email, un code a été envoyé.'})
+            return Response({'message': 'Si un compte est associé à cette adresse e-mail, vous allez recevoir un code.'})
 
         # Rate limit: maximum 3 password reset emails in 24 hours
         one_day_ago = timezone.now() - timedelta(hours=24)
@@ -572,7 +572,7 @@ class PasswordResetRequestView(APIView):
 
         remaining = max(0, 3 - (recent_requests + 1))
         return Response({
-            'message': 'Si un compte existe avec cet email, un code a été envoyé.',
+            'message': 'Si un compte est associé à cette adresse e-mail, vous allez recevoir un code.',
             'remaining_attempts': remaining
         })
 
@@ -587,15 +587,15 @@ class PasswordResetConfirmView(APIView):
         new_password = request.data.get('new_password', '')
 
         if not email or not code or not new_password:
-            return Response({'detail': 'Email, code et nouveau mot de passe requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'Veuillez indiquer votre adresse e-mail, le code reçu et votre nouveau mot de passe.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             user = User.objects.get(email=email)
         except User.DoesNotExist:
-            return Response({'detail': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'detail': 'Aucun compte ne correspond à cette adresse e-mail.'}, status=status.HTTP_404_NOT_FOUND)
 
         if len(new_password) < 8:
-            return Response({'detail': 'Le mot de passe doit contenir au moins 8 caractères'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'Le mot de passe doit contenir au moins 8 caractères.'}, status=status.HTTP_400_BAD_REQUEST)
 
         reset_code = PasswordResetCode.objects.filter(
             user=user, 
@@ -605,7 +605,7 @@ class PasswordResetConfirmView(APIView):
         ).first()
 
         if not reset_code:
-            return Response({'detail': 'Code invalide ou expiré'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'detail': 'Ce code est incorrect ou a expiré. Veuillez demander un nouveau code.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Reset password
         user.set_password(new_password)
@@ -615,7 +615,7 @@ class PasswordResetConfirmView(APIView):
         reset_code.is_used = True
         reset_code.save()
 
-        return Response({'message': 'Mot de passe réinitialisé avec succès'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Votre mot de passe a été réinitialisé. Vous pouvez maintenant vous connecter.'}, status=status.HTTP_200_OK)
 
 
 class ChangePasswordView(APIView):
@@ -648,13 +648,13 @@ class ChangePasswordView(APIView):
         new_password = request.data.get('new_password')
 
         if not old_password or not new_password:
-            return Response({'error': 'Ancien et nouveau mot de passe requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez indiquer votre mot de passe actuel et le nouveau mot de passe.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if not user.check_password(old_password):
-            return Response({'error': 'L\'ancien mot de passe est incorrect'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Votre mot de passe actuel est incorrect.'}, status=status.HTTP_400_BAD_REQUEST)
 
         if len(new_password) < 8:
-            return Response({'error': 'Le nouveau mot de passe doit contenir au moins 8 caractères'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Le nouveau mot de passe doit contenir au moins 8 caractères.'}, status=status.HTTP_400_BAD_REQUEST)
 
         user.set_password(new_password)
         user.save()
@@ -664,7 +664,7 @@ class ChangePasswordView(APIView):
 
         remaining = max(0, 3 - (recent_changes + 1))
         return Response({
-            'message': 'Mot de passe changé avec succès',
+            'message': 'Votre mot de passe a été modifié.',
             'remaining_attempts': remaining
         }, status=status.HTTP_200_OK)
 
@@ -718,13 +718,13 @@ class ProfileSetupView(APIView):
                 serializer.save()
                 return Response({
                     'profile': ProfileSerializer(profile).data,
-                    'message': 'Configuration du profil terminée'
+                    'message': 'Votre profil a bien été configuré.'
                 }, status=status.HTTP_200_OK)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
             logger.error(f"ProfileSetupView error: {e}\n{traceback.format_exc()}")
             return Response(
-                {'detail': f'Server error: {str(e)}'},
+                {'detail': "Impossible d'enregistrer votre profil pour le moment. Veuillez réessayer."},
                 status=status.HTTP_500_INTERNAL_SERVER_ERROR
             )
 
@@ -797,17 +797,18 @@ class ProfileView(APIView):
                         profile.save(update_fields=['avatar'])
                     else:
                         return Response(
-                            {'detail': 'Échec du téléchargement de l\'image'},
+                            {'detail': 'Impossible d\'envoyer votre photo. Veuillez réessayer.'},
                             status=status.HTTP_400_BAD_REQUEST
                         )
                 else:
                     return Response(
-                        {'detail': 'Service d\'hébergement d\'images indisponible'},
+                        {'detail': 'L\'envoi de photos est momentanément indisponible. Veuillez réessayer plus tard.'},
                         status=status.HTTP_502_BAD_GATEWAY
                     )
-            except Exception as e:
+            except Exception:
+                logger.exception("Avatar upload failed in ProfileView.put")
                 return Response(
-                    {'detail': f'Image upload error: {str(e)}'},
+                    {'detail': "Impossible d'envoyer votre photo. Veuillez réessayer."},
                     status=status.HTTP_500_INTERNAL_SERVER_ERROR
                 )
 
@@ -816,7 +817,7 @@ class ProfileView(APIView):
             serializer.save()
             return Response({
                 'profile': ProfileSerializer(profile, context={'request': request}).data,
-                'message': 'Profil mis à jour avec succès'
+                'message': 'Votre profil a été mis à jour.'
             }, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -834,7 +835,7 @@ class ProfileView(APIView):
         # due to foreign key relationships
         user.delete()
 
-        return Response({'message': 'Compte supprimé avec succès'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Votre compte a été supprimé.'}, status=status.HTTP_200_OK)
 
 
 class PublicProfileView(APIView):
@@ -847,7 +848,7 @@ class PublicProfileView(APIView):
 
             # Check if blocked
             if BlockedUser.is_blocked(request.user, user):
-                return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+                return Response({'error': 'Ce joueur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
             # Build response
             data = {
@@ -872,7 +873,7 @@ class PublicProfileView(APIView):
             return Response(data, status=status.HTTP_200_OK)
 
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce joueur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -1030,10 +1031,10 @@ class ClubListView(APIView):
     def post(self, request):
         """Create a new club (admin/manager dashboard)"""
         if not request.user.is_authenticated:
-            return Response({'error': 'Authentification requise'}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response({'error': 'Veuillez vous connecter pour continuer.'}, status=status.HTTP_401_UNAUTHORIZED)
             
         if not is_manager_or_admin(request.user):
-            return Response({'error': 'Seuls les administrateurs et managers peuvent créer des clubs'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'error': 'Seuls les administrateurs et les managers peuvent créer un club.'}, status=status.HTTP_403_FORBIDDEN)
 
         # Build plain dict so we can modify it safely without deep-copying file uploads
         data = {k: v for k, v in request.data.items() if k != 'primary_photo'}
@@ -1081,16 +1082,16 @@ class ClubDetailView(APIView):
             serializer = ClubSerializer(club, context={'request': request})
             return Response(serializer.data, status=status.HTTP_200_OK)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def put(self, request, club_id):
         """Update club (admin/manager dashboard)"""
         try:
             club = Club.objects.get(id=club_id)
             if not check_club_manager_permission(request.user, club):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier ce club.'}, status=status.HTTP_403_FORBIDDEN)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         data = {k: v for k, v in request.data.items() if k != 'primary_photo'}
         serializer = ClubSerializer(club, data=data, partial=True)
@@ -1109,15 +1110,15 @@ class ClubDetailView(APIView):
         try:
             club = Club.objects.get(id=club_id)
             if not check_club_manager_permission(request.user, club):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier ce club.'}, status=status.HTTP_403_FORBIDDEN)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         if 'primary_photo' in request.FILES:
             url = _upload_image_to_freeimage(request.FILES['primary_photo'])
             if not url:
                 return Response(
-                    {'detail': 'Échec du téléchargement de l\'image sur le service d\'hébergement'},
+                    {'detail': 'Impossible d\'envoyer la photo. Veuillez réessayer.'},
                     status=status.HTTP_502_BAD_GATEWAY
                 )
             club.images = [url] + [u for u in (club.images or []) if u != url]
@@ -1142,12 +1143,12 @@ class ClubDetailView(APIView):
         try:
             club = Club.objects.get(id=club_id)
             if not is_admin_user(request.user):
-                return Response({'error': 'Seuls les administrateurs peuvent supprimer des clubs'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seuls les administrateurs peuvent supprimer un club.'}, status=status.HTTP_403_FORBIDDEN)
 
             club.delete()
-            return Response({'message': 'Club supprimé avec succès'}, status=status.HTTP_204_NO_CONTENT)
+            return Response({'message': 'Club supprimé.'}, status=status.HTTP_204_NO_CONTENT)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -1169,7 +1170,7 @@ class CourtListView(APIView):
                     profile = request.user.profile
                     if profile.role == 'manager':
                         if club.manager != request.user:
-                             return Response({'error': 'Vous ne gérez pas ce club'}, status=status.HTTP_403_FORBIDDEN)
+                             return Response({'error': 'Vous ne gérez pas ce club.'}, status=status.HTTP_403_FORBIDDEN)
                 except Exception:
                     pass
 
@@ -1177,14 +1178,14 @@ class CourtListView(APIView):
             serializer = CourtSerializer(courts, many=True)
             return Response(serializer.data, status=status.HTTP_200_OK)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def post(self, request, club_id):
         """Create a new court (admin/manager dashboard)"""
         try:
             club = Club.objects.get(id=club_id)
             if not check_club_manager_permission(request.user, club):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation d\'ajouter un terrain à ce club.'}, status=status.HTTP_403_FORBIDDEN)
             
             serializer = CourtSerializer(data=request.data)
             if serializer.is_valid():
@@ -1192,7 +1193,7 @@ class CourtListView(APIView):
                 return Response(CourtSerializer(court).data, status=status.HTTP_201_CREATED)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class CourtDetailView(APIView):
@@ -1206,14 +1207,14 @@ class CourtDetailView(APIView):
             serializer = CourtSerializer(court)
             return Response(serializer.data, status=status.HTTP_200_OK)
         except Court.DoesNotExist:
-            return Response({'error': 'Court non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce terrain est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def put(self, request, court_id):
         """Update court (admin/manager dashboard)"""
         try:
             court = Court.objects.get(id=court_id)
             if not check_club_manager_permission(request.user, court.club):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier ce terrain.'}, status=status.HTTP_403_FORBIDDEN)
             
             serializer = CourtSerializer(court, data=request.data, partial=True)
             if serializer.is_valid():
@@ -1221,19 +1222,19 @@ class CourtDetailView(APIView):
                 return Response(serializer.data, status=status.HTTP_200_OK)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         except Court.DoesNotExist:
-            return Response({'error': 'Court non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce terrain est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def delete(self, request, court_id):
         """Delete court (admin/manager dashboard)"""
         try:
             court = Court.objects.get(id=court_id)
             if not check_club_manager_permission(request.user, court.club):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation de supprimer ce terrain.'}, status=status.HTTP_403_FORBIDDEN)
             
             court.delete()
-            return Response({'message': 'Court supprimé avec succès'}, status=status.HTTP_204_NO_CONTENT)
+            return Response({'message': 'Terrain supprimé.'}, status=status.HTTP_204_NO_CONTENT)
         except Court.DoesNotExist:
-            return Response({'error': 'Court non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce terrain est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -1269,7 +1270,7 @@ class BookingListView(APIView):
                     # Fallback to only user's bookings if profile error
                     bookings = bookings.filter(user=request.user)
         else:
-            return Response({'error': 'Authentification requise'}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response({'error': 'Veuillez vous connecter pour continuer.'}, status=status.HTTP_401_UNAUTHORIZED)
 
         # Update booking statuses
         for booking in bookings:
@@ -1293,7 +1294,7 @@ class BookingListView(APIView):
         """Create a new booking"""
         if hasattr(request.user, 'profile') and not request.user.profile.is_completed:
             return Response({
-                'error': 'Vous devez compléter votre profil et définir votre niveau avant de réserver un terrain',
+                'error': 'Veuillez compléter votre profil et indiquer votre niveau avant de réserver un terrain.',
                 'profile_incomplete': True
             }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1312,7 +1313,7 @@ class BookingListView(APIView):
             ).exists()
 
             if existing:
-                return Response({'error': 'Ce créneau horaire est déjà réservé'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Ce créneau est déjà réservé. Veuillez en choisir un autre.'}, status=status.HTTP_400_BAD_REQUEST)
 
             booking = serializer.save(user=request.user)
 
@@ -1340,7 +1341,7 @@ class BookingListView(APIView):
                     create_notification(
                         user=club.manager,
                         notification_type='new_booking',
-                        message=f"Nouvelle réservation : {booking.court.name} le {date_str} à {start_str} par {player_name}",
+                        message=f"Nouvelle réservation : {booking.court.name} le {date_str} à {start_str} par {player_name}.",
                         club=club,
                         target='dashboard',
                         title="Nouvelle réservation reçue"
@@ -1365,13 +1366,13 @@ class BookingDetailView(APIView):
             booking = Booking.objects.get(id=booking_id)
             # Check permission
             if booking.user != request.user and not is_admin_user(request.user):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas accès à cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
 
             booking.update_status()
             serializer = BookingSerializer(booking)
             return Response(serializer.data, status=status.HTTP_200_OK)
         except Booking.DoesNotExist:
-            return Response({'error': 'Réservation non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def put(self, request, booking_id):
         """Update booking status"""
@@ -1381,7 +1382,7 @@ class BookingDetailView(APIView):
             is_admin = is_admin_user(request.user)
 
             if booking.user != request.user and not is_admin:
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
 
             new_status = request.data.get('status')
             allowed_statuses = ['cancelled', 'confirmed']
@@ -1418,9 +1419,9 @@ class BookingDetailView(APIView):
                         logger.error(f"Failed to create app notification: {e}")
 
                 return Response(BookingSerializer(booking).data, status=status.HTTP_200_OK)
-            return Response({'error': 'Statut invalide'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Ce changement de statut n\'est pas possible pour cette réservation.'}, status=status.HTTP_400_BAD_REQUEST)
         except Booking.DoesNotExist:
-            return Response({'error': 'Réservation non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def delete(self, request, booking_id):
         """Cancel booking"""
@@ -1428,7 +1429,7 @@ class BookingDetailView(APIView):
             booking = Booking.objects.get(id=booking_id)
             # Check permission
             if booking.user != request.user and not is_admin_user(request.user):
-                return Response({'error': 'Permission refusée'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Vous n\'avez pas l\'autorisation d\'annuler cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
 
             booking.status = 'cancelled'
             booking.save()
@@ -1454,7 +1455,7 @@ class BookingDetailView(APIView):
                     create_notification(
                         user=club.manager,
                         notification_type='booking_cancelled',
-                        message=f"Réservation annulée : {booking.court.name} le {date_str} à {start_str} par {player_name}",
+                        message=f"Réservation annulée : {booking.court.name} le {date_str} à {start_str} par {player_name}.",
                         club=club,
                         target='dashboard',
                         title="Réservation annulée"
@@ -1462,10 +1463,10 @@ class BookingDetailView(APIView):
             except Exception as e:
                 logger.error(f"Failed to send booking cancellation notifications: {e}")
 
-            return Response({'message': 'Réservation annulée avec succès'}, status=status.HTTP_200_OK)
+            return Response({'message': 'Réservation annulée.'}, status=status.HTTP_200_OK)
 
         except Booking.DoesNotExist:
-            return Response({'error': 'Réservation non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -1620,11 +1621,11 @@ class MatchListView(APIView):
     def post(self, request):
         """Create a new match - Requires authentication"""
         if not request.user.is_authenticated:
-            return Response({'error': 'Authentification requise pour créer des matchs'}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response({'error': 'Veuillez vous connecter pour créer un match.'}, status=status.HTTP_401_UNAUTHORIZED)
 
         if hasattr(request.user, 'profile') and not request.user.profile.is_completed:
             return Response({
-                'error': 'Vous devez compléter votre profil et définir votre niveau avant de créer un match',
+                'error': 'Veuillez compléter votre profil et indiquer votre niveau avant de créer un match.',
                 'profile_incomplete': True
             }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1708,7 +1709,7 @@ class MatchDetailView(APIView):
 
             return Response(data, status=status.HTTP_200_OK)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def put(self, request, match_id):
         """Update match (organizer only)"""
@@ -1718,7 +1719,7 @@ class MatchDetailView(APIView):
             # Check permission
             is_admin = is_admin_user(request.user)
             if match.organizer != request.user and not is_admin:
-                return Response({'error': 'Seul l\'organisateur ou un administrateur peut modifier le match'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seul l\'organisateur ou un administrateur peut modifier ce match.'}, status=status.HTTP_403_FORBIDDEN)
 
             # Handle special actions
             action = request.data.get('action')
@@ -1727,32 +1728,32 @@ class MatchDetailView(APIView):
                 match.is_open = False
                 match.save()
 
-                # Notify participants (including organizer and all confirmed players)
+                # Notify the organizer and all confirmed players, except whoever
+                # cancelled: the app already confirms it to them.
                 users_to_notify = set()
                 if match.organizer:
                     users_to_notify.add(match.organizer)
                 for participant in match.participants.filter(status='confirmed'):
                     if participant.user:
                         users_to_notify.add(participant.user)
+                users_to_notify.discard(request.user)
 
                 for user in users_to_notify:
                     create_notification(
                         user=user,
                         notification_type='match_cancelled',
                         match=match,
-                        message=f'Le match "{match.title}" a été annulé',
+                        message=f'Le match "{match.title}" a été annulé.',
                         target='mobile',
                         title="Match annulé"
                     )
 
-                    # Send cancellation email to confirmed players (excluding the organizer who cancelled)
-                    if user != request.user:
-                        try:
-                            send_match_cancelled_email(user, match)
-                        except Exception as e:
-                            logger.error(f"Failed to send match cancelled email: {e}")
+                    try:
+                        send_match_cancelled_email(user, match)
+                    except Exception as e:
+                        logger.error(f"Failed to send match cancelled email: {e}")
 
-                return Response({'message': 'Match annulé avec succès'}, status=status.HTTP_200_OK)
+                return Response({'message': 'Match annulé.'}, status=status.HTTP_200_OK)
 
             # Regular update
             is_only_status = set(request.data.keys()) <= {'status'}
@@ -1780,7 +1781,7 @@ class MatchDetailView(APIView):
                 return Response(serializer.data, status=status.HTTP_200_OK)
             return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def delete(self, request, match_id):
         """Delete match (organizer only)"""
@@ -1790,7 +1791,7 @@ class MatchDetailView(APIView):
             # Check permission
             is_admin = is_admin_user(request.user)
             if match.organizer != request.user and not is_admin:
-                return Response({'error': 'Seul l\'organisateur ou un administrateur peut supprimer le match'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seul l\'organisateur ou un administrateur peut supprimer ce match.'}, status=status.HTTP_403_FORBIDDEN)
 
             # Notify all match members via in-app notification & push before deletion
             try:
@@ -1818,9 +1819,9 @@ class MatchDetailView(APIView):
                         logger.error(f"Failed to send match cancelled email: {e}")
 
             match.delete()
-            return Response({'message': 'Match supprimé avec succès'}, status=status.HTTP_204_NO_CONTENT)
+            return Response({'message': 'Match supprimé.'}, status=status.HTTP_204_NO_CONTENT)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class MatchJoinView(APIView):
@@ -1832,7 +1833,7 @@ class MatchJoinView(APIView):
         try:
             if hasattr(request.user, 'profile') and not request.user.profile.is_completed:
                 return Response({
-                    'error': 'Vous devez compléter votre profil et définir votre niveau avant de rejoindre un match',
+                    'error': 'Veuillez compléter votre profil et indiquer votre niveau avant de rejoindre un match.',
                     'profile_incomplete': True
                 }, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1840,7 +1841,7 @@ class MatchJoinView(APIView):
 
             # Check if match is open
             if match.status != 'open':
-                return Response({'error': 'Le match n\'est pas ouvert aux inscriptions'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Ce match n\'est plus ouvert aux inscriptions.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check skill level using user's evaluation type
             user_skill = request.user.profile.skill_level if hasattr(request.user, 'profile') else 5
@@ -1852,13 +1853,13 @@ class MatchJoinView(APIView):
                 min_level = match.min_skill_level_new
                 max_level = match.max_skill_level_new
             if user_skill < min_level or user_skill > max_level:
-                return Response({'error': 'Votre niveau de jeu ne correspond pas aux exigences du match'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Votre niveau ne correspond pas au niveau demandé pour ce match.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check if already joined
             existing = MatchParticipant.objects.filter(match=match, user=request.user).first()
             if existing:
                 if existing.status == 'confirmed':
-                    return Response({'error': 'Vous avez déjà rejoint ce match'}, status=status.HTTP_400_BAD_REQUEST)
+                    return Response({'error': 'Vous avez déjà rejoint ce match.'}, status=status.HTTP_400_BAD_REQUEST)
                 else:
                     # Update status
                     existing.status = 'confirmed'
@@ -1918,7 +1919,7 @@ class MatchJoinView(APIView):
 
             return Response(MatchParticipantSerializer(participant).data, status=status.HTTP_201_CREATED)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def delete(self, request, match_id):
         """Leave a match"""
@@ -1927,7 +1928,7 @@ class MatchJoinView(APIView):
             participant = MatchParticipant.objects.filter(match=match, user=request.user).first()
 
             if not participant:
-                return Response({'error': 'Vous ne participez pas à ce match'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous ne participez pas à ce match.'}, status=status.HTTP_400_BAD_REQUEST)
 
             quitter_name = get_user_display_name(request.user)
             members_to_notify = get_match_members(match, exclude_user=request.user)
@@ -1955,9 +1956,9 @@ class MatchJoinView(APIView):
             except Exception as e:
                 logger.error(f"Failed to send player left notifications: {e}")
 
-            return Response({'message': 'Vous avez quitté le match avec succès'}, status=status.HTTP_200_OK)
+            return Response({'message': 'Vous avez quitté le match.'}, status=status.HTTP_200_OK)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class MatchParticipantManageView(APIView):
@@ -1971,12 +1972,12 @@ class MatchParticipantManageView(APIView):
 
             # Check if user is organizer
             if match.organizer != request.user:
-                return Response({'error': 'Seul l\'organisateur peut retirer des participants'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seul l\'organisateur peut retirer un joueur du match.'}, status=status.HTTP_403_FORBIDDEN)
 
             # Cannot remove player after match has ended or started
             match_start = match.get_match_datetime_start()
             if match.status in ['completed', 'cancelled'] or (match_start and match_start < timezone.now()):
-                return Response({'error': 'Impossible de retirer un joueur d\'un match déjà commencé ou terminé'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Impossible de retirer un joueur d\'un match déjà commencé ou terminé.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Find and remove participant
             participant = MatchParticipant.objects.filter(
@@ -1985,7 +1986,7 @@ class MatchParticipantManageView(APIView):
             ).first()
 
             if not participant:
-                return Response({'error': 'Participant non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+                return Response({'error': 'Ce joueur ne participe pas à ce match.'}, status=status.HTTP_404_NOT_FOUND)
 
             removed_user = participant.user
             kicked_name = get_user_display_name(removed_user)
@@ -1997,7 +1998,7 @@ class MatchParticipantManageView(APIView):
                         user=removed_user,
                         notification_type='match_player_kicked',
                         match=match,
-                        message=f'Vous avez été retiré du match "{match.title}" par l\'organisateur',
+                        message=f'Vous avez été retiré du match "{match.title}" par l\'organisateur.',
                         target='mobile',
                         title="Retiré du match",
                         data={'match_id': str(match.id), 'type': 'match_player_kicked'}
@@ -2038,9 +2039,9 @@ class MatchParticipantManageView(APIView):
                 match.is_open = True
                 match.save()
 
-            return Response({'message': 'Participant retiré avec succès'}, status=status.HTTP_200_OK)
+            return Response({'message': 'Joueur retiré du match.'}, status=status.HTTP_200_OK)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class MatchInviteView(APIView):
@@ -2055,19 +2056,19 @@ class MatchInviteView(APIView):
             # Organizer or any confirmed match member can invite friends
             is_member = (match.organizer == request.user) or match.participants.filter(match=match, user=request.user, status='confirmed').exists()
             if not is_member:
-                return Response({'error': 'Seuls les membres du match peuvent inviter des amis'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seuls les joueurs du match peuvent inviter des amis.'}, status=status.HTTP_403_FORBIDDEN)
 
             # Get friend IDs from request
             friend_ids = request.data.get('friend_ids', [])
 
             if not friend_ids:
-                return Response({'error': 'Aucun ami spécifié'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Veuillez sélectionner au moins un ami à inviter.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Convert string IDs to integers if needed
             try:
                 friend_ids = [int(fid) if isinstance(fid, str) else fid for fid in friend_ids]
             except (ValueError, TypeError):
-                return Response({'error': 'Format d\'ID d\'utilisateur invalide'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Impossible d\'inviter les amis sélectionnés. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
             results = []
             invited_count = 0
@@ -2089,7 +2090,7 @@ class MatchInviteView(APIView):
                             'user_id': friend_id,
                             'username': friend.username,
                             'success': False,
-                            'error': 'Déjà dans le match'
+                            'error': 'Ce joueur participe déjà au match.'
                         })
                         continue
 
@@ -2106,7 +2107,7 @@ class MatchInviteView(APIView):
                             'user_id': friend_id,
                             'username': friend.username,
                             'success': False,
-                            'error': 'Déjà invité'
+                            'error': 'Ce joueur a déjà été invité.'
                         })
                         continue
 
@@ -2115,7 +2116,7 @@ class MatchInviteView(APIView):
                         user=friend,
                         notification_type='match_invite',
                         match=match,
-                        message=f'{inviter_name} vous a invité à rejoindre "{match.title}"',
+                        message=f'{inviter_name} vous invite à rejoindre le match "{match.title}".',
                         target='mobile',
                         title="Invitation à un match",
                         data={'match_id': str(match.id), 'type': 'match_invite'}
@@ -2133,18 +2134,22 @@ class MatchInviteView(APIView):
                     results.append({
                         'user_id': friend_id,
                         'success': False,
-                        'error': 'Utilisateur non trouvé'
+                        'error': 'Ce joueur est introuvable.'
                     })
 
             return Response({
-                'message': f'{invited_count} ami(s) invité(s) avec succès',
+                'message': (
+                    "Aucune invitation n'a été envoyée." if invited_count == 0
+                    else "1 ami invité." if invited_count == 1
+                    else f"{invited_count} amis invités."
+                ),
                 'invited_count': invited_count,
                 'total_requested': len(friend_ids),
                 'results': results
             }, status=status.HTTP_200_OK)
 
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class MatchChatView(APIView):
@@ -2164,13 +2169,13 @@ class MatchChatView(APIView):
             ).exists()
 
             if not (match.organizer == request.user or is_participant):
-                return Response({'error': 'Non autorisé à voir le chat'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seuls les joueurs du match peuvent voir la discussion.'}, status=status.HTTP_403_FORBIDDEN)
 
             messages = match.messages.all().order_by('created_at')
             serializer = MatchMessageSerializer(messages, many=True)
             return Response(serializer.data, status=status.HTTP_200_OK)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def post(self, request, match_id):
         """Send message in match chat"""
@@ -2185,11 +2190,11 @@ class MatchChatView(APIView):
             ).exists()
 
             if not (match.organizer == request.user or is_participant):
-                return Response({'error': 'Non autorisé à envoyer des messages'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seuls les joueurs du match peuvent envoyer des messages.'}, status=status.HTTP_403_FORBIDDEN)
 
             content = request.data.get('content')
             if not content:
-                return Response({'error': 'Le contenu du message est requis'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Veuillez écrire un message.'}, status=status.HTTP_400_BAD_REQUEST)
 
             message = MatchMessage.objects.create(
                 match=match,
@@ -2200,7 +2205,7 @@ class MatchChatView(APIView):
             serializer = MatchMessageSerializer(message)
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class MatchCommentView(APIView):
@@ -2212,7 +2217,7 @@ class MatchCommentView(APIView):
         try:
             match = Match.objects.get(id=match_id)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         # Comments only allowed on public matches (admins can view all)
         if not match.is_public and not is_admin_user(request.user):
@@ -2235,12 +2240,12 @@ class MatchCommentView(APIView):
         try:
             match = Match.objects.get(id=match_id)
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         # STRICT RULE: Comments only allowed on public matches
         if not match.is_public:
             return Response(
-                {'error': 'Impossible de commenter sur un match privé.'},
+                {'error': 'Les commentaires ne sont pas disponibles sur un match privé.'},
                 status=status.HTTP_403_FORBIDDEN
             )
 
@@ -2257,7 +2262,7 @@ class MatchCommentView(APIView):
             try:
                 parent_comment = MatchComment.objects.get(id=parent_comment_id, match=match)
             except MatchComment.DoesNotExist:
-                return Response({'error': 'Commentaire parent non trouvé.'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Le commentaire auquel vous répondez n\'existe plus.'}, status=status.HTTP_400_BAD_REQUEST)
 
         comment = MatchComment.objects.create(
             match=match,
@@ -2281,7 +2286,7 @@ class MatchCommentView(APIView):
 
         for recipient in recipients:
             is_reply = parent_comment is not None
-            title = f"Réponse sur {match.title}" if is_reply else f"Nouveau commentaire sur {match.title}"
+            title = f'Nouvelle réponse sur "{match.title}"' if is_reply else f'Nouveau commentaire sur "{match.title}"'
             body_preview = content[:60] + ('...' if len(content) > 60 else '')
             message_text = f"{author_display_name} : {body_preview}"
 
@@ -2314,15 +2319,15 @@ class MatchCommentDetailView(APIView):
         try:
             comment = MatchComment.objects.get(id=comment_id, match_id=match_id)
         except MatchComment.DoesNotExist:
-            return Response({'error': 'Commentaire non trouvé.'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce commentaire est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         is_author = comment.author == request.user
         is_organizer = comment.match.organizer == request.user
         if not (is_author or is_organizer or is_admin_user(request.user)):
-            return Response({'error': 'Non autorisé à supprimer ce commentaire.'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'error': 'Vous n\'avez pas l\'autorisation de supprimer ce commentaire.'}, status=status.HTTP_403_FORBIDDEN)
 
         comment.delete()
-        return Response({'message': 'Commentaire supprimé avec succès.'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Commentaire supprimé.'}, status=status.HTTP_200_OK)
 
 
 class AdminCommentModerationView(APIView):
@@ -2376,10 +2381,10 @@ class AdminCommentDetailView(APIView):
         try:
             comment = MatchComment.objects.get(id=comment_id)
         except MatchComment.DoesNotExist:
-            return Response({'error': 'Commentaire non trouvé.'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce commentaire est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         comment.delete()
-        return Response({'message': 'Commentaire supprimé avec succès.'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Commentaire supprimé.'}, status=status.HTTP_200_OK)
 
 
 class AdminBulkDeleteView(APIView):
@@ -2391,12 +2396,12 @@ class AdminBulkDeleteView(APIView):
         ids = request.data.get('ids', [])
 
         if not entity or not isinstance(ids, list) or len(ids) == 0:
-            return Response({'error': 'Entité et liste d\'identifiants requises.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez sélectionner au moins un élément à supprimer.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             ids = [int(i) for i in ids]
         except (ValueError, TypeError):
-            return Response({'error': 'Identifiants invalides.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'La sélection n\'est pas valide. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
         deleted_count = 0
 
@@ -2431,10 +2436,10 @@ class AdminBulkDeleteView(APIView):
             qs.delete()
 
         else:
-            return Response({'error': f'Entité "{entity}" non supportée.'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': "Ce type d'élément ne peut pas être supprimé."}, status=status.HTTP_400_BAD_REQUEST)
 
         return Response({
-            'message': f'{deleted_count} éléments supprimés avec succès.',
+            'message': ("Aucun élément n'a été supprimé." if deleted_count == 0 else "1 élément supprimé." if deleted_count == 1 else f"{deleted_count} éléments supprimés."),
             'deleted_count': deleted_count
         }, status=status.HTTP_200_OK)
 
@@ -2450,11 +2455,11 @@ class MatchFinishView(APIView):
 
             # Only organizer can finish the match
             if match.organizer != request.user:
-                return Response({'error': 'Seul l\'organisateur peut marquer le match comme terminé'}, status=status.HTTP_403_FORBIDDEN)
+                return Response({'error': 'Seul l\'organisateur peut enregistrer le résultat du match.'}, status=status.HTTP_403_FORBIDDEN)
 
             # Check if match time has passed or is in progress
             if not (match.is_in_progress() or match.is_completed()):
-                return Response({'error': 'Le match n\'est pas encore commencé'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Le match n\'a pas encore commencé.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Get winner and loser IDs from request
             winner_ids = request.data.get('winner_ids', [])
@@ -2465,16 +2470,16 @@ class MatchFinishView(APIView):
                 winner_ids = [int(wid) if isinstance(wid, str) else wid for wid in winner_ids]
                 loser_ids = [int(lid) if isinstance(lid, str) else lid for lid in loser_ids]
             except (ValueError, TypeError):
-                return Response({'error': 'Format d\'ID d\'utilisateur invalide'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Impossible d\'enregistrer le résultat. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check if all users are participants
             for winner_id in winner_ids:
                 if not match.participants.filter(user_id=winner_id, status='confirmed').exists() and match.organizer.id != winner_id:
-                    return Response({'error': f'L\'utilisateur {winner_id} n\'est pas un participant'}, status=status.HTTP_400_BAD_REQUEST)
+                    return Response({'error': 'Tous les joueurs sélectionnés doivent participer au match.'}, status=status.HTTP_400_BAD_REQUEST)
 
             for loser_id in loser_ids:
                 if not match.participants.filter(user_id=loser_id, status='confirmed').exists() and match.organizer.id != loser_id:
-                    return Response({'error': f'L\'utilisateur {loser_id} n\'est pas un participant'}, status=status.HTTP_400_BAD_REQUEST)
+                    return Response({'error': 'Tous les joueurs sélectionnés doivent participer au match.'}, status=status.HTTP_400_BAD_REQUEST)
 
             was_already_completed = (match.status == 'completed' and match.winners.exists())
 
@@ -2538,17 +2543,18 @@ class MatchFinishView(APIView):
                         )
 
                 return Response({
-                    'message': 'Résultats du match mis à jour avec succès' if was_already_completed else 'Match marqué comme terminé avec succès',
+                    'message': 'Résultats du match mis à jour.' if was_already_completed else 'Match marqué comme terminé avec succès',
                     'match_id': match.id,
                     'status': match.status
                 }, status=status.HTTP_200_OK)
             else:
-                return Response({'error': 'Échec de l\'enregistrement des vainqueurs/perdants'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Impossible d\'enregistrer les vainqueurs et les perdants. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
         except Match.DoesNotExist:
-            return Response({'error': 'Match non trouvé'}, status=status.HTTP_404_NOT_FOUND)
-        except Exception as e:
-            return Response({'error': str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+            return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
+        except Exception:
+            logger.exception("Failed to finish match %s", match_id)
+            return Response({'error': "Impossible d'enregistrer le résultat du match. Veuillez réessayer."}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 
 # ============================================================================
@@ -2593,7 +2599,7 @@ class PlayerRatingView(APIView):
             # Check if match is completed
             match = Match.objects.get(id=match_id)
             if match.status != 'completed':
-                return Response({'error': 'L\'évaluation n\'est possible qu\'après la fin du match'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous pourrez évaluer les joueurs une fois le match terminé.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check if user was in the match
             was_participant = (
@@ -2606,7 +2612,7 @@ class PlayerRatingView(APIView):
             )
 
             if not was_participant:
-                return Response({'error': 'Vous ne participiez pas à ce match'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous ne pouvez évaluer que les joueurs d\'un match auquel vous avez participé.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check if already rated
             existing = Rating.objects.filter(
@@ -2616,7 +2622,7 @@ class PlayerRatingView(APIView):
             ).exists()
 
             if existing:
-                return Response({'error': 'Vous avez déjà évalué ce joueur pour ce match'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous avez déjà évalué ce joueur pour ce match.'}, status=status.HTTP_400_BAD_REQUEST)
 
             rating = serializer.save(rater=request.user)
 
@@ -2668,7 +2674,7 @@ class CourtRatingView(APIView):
             ).exists()
 
             if existing:
-                return Response({'error': 'Vous avez déjà évalué ce terrain pour ce match'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous avez déjà évalué ce terrain pour ce match.'}, status=status.HTTP_400_BAD_REQUEST)
 
             rating = serializer.save(rater=request.user)
 
@@ -2695,11 +2701,12 @@ class PendingRatingMatchView(APIView):
             status='confirmed'
         ).values_list('match_id', flat=True)
 
+        # A cancelled match has no result to declare and nothing to rate.
         candidate_matches = Match.objects.filter(
             Q(organizer=user) | Q(id__in=participant_match_ids)
         ).filter(
             date_time__gte=cutoff - timedelta(hours=6)
-        ).order_by('-date_time')
+        ).exclude(status='cancelled').order_by('-date_time')
 
         for match in candidate_matches:
             match.update_status()
@@ -2808,7 +2815,7 @@ class PostLikeView(APIView):
                 'like_count': post.like_count
             }, status=status.HTTP_200_OK)
         except CommunityPost.DoesNotExist:
-            return Response({'error': 'Publication non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette publication est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class PostReplyView(APIView):
@@ -2823,7 +2830,7 @@ class PostReplyView(APIView):
             serializer = PostReplySerializer(replies, many=True, context={'request': request})
             return Response(serializer.data, status=status.HTTP_200_OK)
         except CommunityPost.DoesNotExist:
-            return Response({'error': 'Publication non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette publication est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def post(self, request, post_id):
         """Create a reply"""
@@ -2833,7 +2840,7 @@ class PostReplyView(APIView):
             parent_reply_id = request.data.get('parent_reply_id')
 
             if not content:
-                return Response({'error': 'Contenu requis'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Veuillez écrire votre réponse.'}, status=status.HTTP_400_BAD_REQUEST)
 
             reply = PostReply.objects.create(
                 post=post,
@@ -2845,7 +2852,7 @@ class PostReplyView(APIView):
             serializer = PostReplySerializer(reply, context={'request': request})
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         except CommunityPost.DoesNotExist:
-            return Response({'error': 'Publication non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette publication est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -2882,11 +2889,11 @@ class FriendRequestView(APIView):
             receiver = User.objects.get(id=receiver_id)
 
             if receiver == request.user:
-                return Response({'error': 'Vous ne pouvez pas vous envoyer de demande d\'ami'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous ne pouvez pas vous ajouter vous-même en ami.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check if already friends
             if Friendship.are_friends(request.user, receiver):
-                return Response({'error': 'Déjà amis'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous êtes déjà amis avec ce joueur.'}, status=status.HTTP_400_BAD_REQUEST)
 
             # Check if request already exists
             existing = FriendRequest.objects.filter(
@@ -2896,7 +2903,7 @@ class FriendRequestView(APIView):
 
             if existing:
                 if existing.status == 'pending':
-                    return Response({'error': 'Demande d\'ami déjà en cours'}, status=status.HTTP_400_BAD_REQUEST)
+                    return Response({'error': 'Une demande d\'ami est déjà en attente avec ce joueur.'}, status=status.HTTP_400_BAD_REQUEST)
                 else:
                     # Delete old request (accepted/rejected) before creating new one
                     existing.delete()
@@ -2915,7 +2922,7 @@ class FriendRequestView(APIView):
                 user=receiver,
                 notification_type='friend_request',
                 friend_request=friend_request,
-                message=f"{sender_name} vous a envoyé une demande d'ami",
+                message=f"{sender_name} vous a envoyé une demande d'ami.",
                 target='mobile',
                 title="Demande d'ami",
                 data={'friend_request_id': str(friend_request.id), 'type': 'friend_request'}
@@ -2924,7 +2931,7 @@ class FriendRequestView(APIView):
             return Response(FriendRequestSerializer(friend_request).data, status=status.HTTP_201_CREATED)
 
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce joueur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class FriendRequestManageView(APIView):
@@ -2958,25 +2965,25 @@ class FriendRequestManageView(APIView):
                     user=friend_request.sender,
                     notification_type='friend_accepted',
                     friend_request=friend_request,
-                    message=f"{responder_name} a accepté votre demande d'ami",
+                    message=f"{responder_name} a accepté votre demande d'ami.",
                     target='mobile',
                     title="Demande d'ami acceptée",
                     data={'friend_request_id': str(friend_request.id), 'type': 'friend_accepted'}
                 )
 
 
-                return Response({'message': 'Demande d\'ami acceptée'}, status=status.HTTP_200_OK)
+                return Response({'message': 'Demande d\'ami acceptée. Vous êtes maintenant amis !'}, status=status.HTTP_200_OK)
 
             elif action == 'reject':
                 friend_request.status = 'rejected'
                 friend_request.save()
-                return Response({'message': 'Demande d\'ami refusée'}, status=status.HTTP_200_OK)
+                return Response({'message': 'Demande d\'ami refusée.'}, status=status.HTTP_200_OK)
 
             else:
-                return Response({'error': 'Action invalide'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Veuillez choisir d\'accepter ou de refuser cette demande.'}, status=status.HTTP_400_BAD_REQUEST)
 
         except FriendRequest.DoesNotExist:
-            return Response({'error': 'Demande d\'ami non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cette demande d\'ami est introuvable ou a déjà été traitée.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class FriendsListView(APIView):
@@ -3022,12 +3029,12 @@ class FriendsListView(APIView):
 
             if friendship:
                 friendship.delete()
-                return Response({'message': 'Ami retiré'}, status=status.HTTP_200_OK)
+                return Response({'message': 'Ce joueur a été retiré de vos amis.'}, status=status.HTTP_200_OK)
             else:
-                return Response({'error': 'Pas amis'}, status=status.HTTP_400_BAD_REQUEST)
+                return Response({'error': 'Vous n\'êtes pas amis avec ce joueur.'}, status=status.HTTP_400_BAD_REQUEST)
 
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce joueur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 class FriendSuggestionsView(APIView):
@@ -3196,7 +3203,7 @@ class NotificationView(APIView):
                 qs = qs.filter(target__in=[target, 'both'])
             qs.update(is_read=True)
 
-        return Response({'message': 'Notifications marquées comme lues'}, status=status.HTTP_200_OK)
+        return Response({'message': 'Notifications marquées comme lues.'}, status=status.HTTP_200_OK)
 
     def delete(self, request, pk=None):
         """Delete notifications: single by url/param/body, bulk by IDs, or bulk all (with optional target filter)"""
@@ -3210,9 +3217,9 @@ class NotificationView(APIView):
                 user=request.user
             ).delete()
             if deleted_count == 0:
-                return Response({'error': 'Notification non trouvée'}, status=status.HTTP_404_NOT_FOUND)
+                return Response({'error': 'Cette notification est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
             return Response(
-                {'message': 'Notification supprimée', 'deleted_count': deleted_count},
+                {'message': 'Notification supprimée.', 'deleted_count': deleted_count},
                 status=status.HTTP_200_OK
             )
 
@@ -3222,7 +3229,7 @@ class NotificationView(APIView):
                 user=request.user
             ).delete()
             return Response(
-                {'message': f'{deleted_count} notifications supprimées', 'deleted_count': deleted_count},
+                {'message': ("Aucune notification supprimée." if deleted_count == 0 else "1 notification supprimée." if deleted_count == 1 else f"{deleted_count} notifications supprimées."), 'deleted_count': deleted_count},
                 status=status.HTTP_200_OK
             )
 
@@ -3233,7 +3240,7 @@ class NotificationView(APIView):
         deleted_count, _ = qs.delete()
 
         return Response(
-            {'message': 'Toutes les notifications ont été supprimées', 'deleted_count': deleted_count},
+            {'message': 'Toutes les notifications ont été supprimées.', 'deleted_count': deleted_count},
             status=status.HTTP_200_OK
         )
 
@@ -3248,7 +3255,7 @@ class DeviceTokenView(APIView):
         device_type = request.data.get('device_type', 'android')
 
         if not token:
-            return Response({'error': 'Token est requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Impossible d\'activer les notifications sur cet appareil. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
         device_token, created = DeviceToken.objects.update_or_create(
             token=token,
@@ -3259,7 +3266,7 @@ class DeviceTokenView(APIView):
         )
 
         return Response({
-            'message': 'Token FCM enregistré avec succès',
+            'message': 'Notifications activées sur cet appareil.',
             'created': created
         }, status=status.HTTP_200_OK)
 
@@ -3272,7 +3279,7 @@ class DeviceTokenView(APIView):
             deleted_count, _ = DeviceToken.objects.filter(user=request.user).delete()
 
         return Response({
-            'message': f'{deleted_count} token(s) supprimé(s)'
+            'message': 'Notifications désactivées.'
         }, status=status.HTTP_200_OK)
 
 
@@ -3317,7 +3324,7 @@ class UserStatsView(APIView):
             try:
                 user = User.objects.get(id=user_id)
             except User.DoesNotExist:
-                return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+                return Response({'error': 'Ce joueur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
         else:
             user = request.user
 
@@ -3325,7 +3332,7 @@ class UserStatsView(APIView):
             serializer = PlayerStatsSerializer(user.stats)
             return Response(serializer.data, status=status.HTTP_200_OK)
         else:
-            return Response({'error': 'Statistiques non trouvées'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Aucune statistique n\'est disponible pour ce joueur.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -3410,7 +3417,7 @@ class UserDetailManagementView(APIView):
             serializer = UserDetailSerializer(user, context={'request': request})
             return Response(serializer.data, status=status.HTTP_200_OK)
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cet utilisateur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def put(self, request, user_id):
         return self.patch(request, user_id)
@@ -3428,7 +3435,7 @@ class UserDetailManagementView(APIView):
                 pwd = request.data['password'].strip() if isinstance(request.data['password'], str) else str(request.data['password'])
                 if pwd:
                     if len(pwd) < 6:
-                        return Response({'password': ['Le mot de passe doit contenir au moins 6 caractères']}, status=status.HTTP_400_BAD_REQUEST)
+                        return Response({'password': ['Le mot de passe doit contenir au moins 6 caractères.']}, status=status.HTTP_400_BAD_REQUEST)
                     user.set_password(pwd)
             user.save()
 
@@ -3455,16 +3462,16 @@ class UserDetailManagementView(APIView):
             serializer = UserDetailSerializer(user, context={'request': request})
             return Response(serializer.data, status=status.HTTP_200_OK)
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cet utilisateur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
     def delete(self, request, user_id):
         """Delete a user"""
         try:
             user = User.objects.get(id=user_id)
             user.delete()
-            return Response({'message': 'Utilisateur supprimé avec succès'}, status=status.HTTP_204_NO_CONTENT)
+            return Response({'message': 'Utilisateur supprimé.'}, status=status.HTTP_204_NO_CONTENT)
         except User.DoesNotExist:
-            return Response({'error': 'Utilisateur non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Cet utilisateur est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -3480,7 +3487,7 @@ class UserSearchView(APIView):
         query = request.query_params.get('q', '').strip()
 
         if len(query) < 2:
-            return Response({'error': 'Requête de recherche trop courte'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez saisir au moins 2 caractères pour lancer la recherche.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Get blocked user IDs
         blocked_user_ids = BlockedUser.get_blocked_user_ids(request.user)
@@ -3566,12 +3573,12 @@ class SavedClubView(APIView):
         club_id = request.data.get('club_id')
 
         if not club_id:
-            return Response({'error': 'club_id est requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez sélectionner un club.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             club = Club.objects.get(id=club_id)
         except Club.DoesNotExist:
-            return Response({'error': 'Club non trouvé'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
         # Check if already saved
         saved_club, created = SavedClub.objects.get_or_create(
@@ -3583,7 +3590,7 @@ class SavedClubView(APIView):
             serializer = SavedClubSerializer(saved_club, context={'request': request})
             return Response(serializer.data, status=status.HTTP_201_CREATED)
         else:
-            return Response({'error': 'Club déjà enregistré'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Ce club est déjà dans vos favoris.'}, status=status.HTTP_400_BAD_REQUEST)
 
     def delete(self, request):
         """Unsave/unfavorite a club"""
@@ -3592,14 +3599,14 @@ class SavedClubView(APIView):
         club_id = request.data.get('club_id')
 
         if not club_id:
-            return Response({'error': 'club_id est requis'}, status=status.HTTP_400_BAD_REQUEST)
+            return Response({'error': 'Veuillez sélectionner un club.'}, status=status.HTTP_400_BAD_REQUEST)
 
         try:
             saved_club = SavedClub.objects.get(user=request.user, club_id=club_id)
             saved_club.delete()
-            return Response({'message': 'Club retiré des favoris'}, status=status.HTTP_200_OK)
+            return Response({'message': 'Club retiré de vos favoris.'}, status=status.HTTP_200_OK)
         except SavedClub.DoesNotExist:
-            return Response({'error': 'Club non enregistré dans les favoris'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'error': 'Ce club ne fait pas partie de vos favoris.'}, status=status.HTTP_404_NOT_FOUND)
 
 
 # ============================================================================
@@ -3677,11 +3684,11 @@ class AppVersionView(APIView):
 
     def _update_config(self, request):
         if not request.user.is_authenticated:
-            return Response({'error': 'Authentification requise'}, status=status.HTTP_401_UNAUTHORIZED)
+            return Response({'error': 'Veuillez vous connecter pour continuer.'}, status=status.HTTP_401_UNAUTHORIZED)
 
         # Allow admin/staff or admin user
         if not (request.user.is_staff or is_admin_user(request.user)):
-            return Response({'error': 'Permission refusée. Seul un administrateur peut modifier la version de l\'application.'}, status=status.HTTP_403_FORBIDDEN)
+            return Response({'error': 'Seul un administrateur peut modifier la version de l\'application.'}, status=status.HTTP_403_FORBIDDEN)
 
         from .models import AppVersion
 
@@ -3715,7 +3722,7 @@ class AppVersionView(APIView):
         store_url = config.store_url_ios if platform == 'ios' else config.store_url_android
 
         return Response({
-            'message': 'Configuration de version mise à jour avec succès',
+            'message': 'Paramètres de version mis à jour.',
             'platform': config.platform,
             'min_version': config.min_version,
             'latest_version': config.latest_version,

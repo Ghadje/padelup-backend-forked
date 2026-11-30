@@ -444,7 +444,7 @@ class MatchSerializer(serializers.ModelSerializer):
             if target_dt < (now - timedelta(seconds=60)):
                 # If updating an existing match without changing its date_time, allow it
                 if not self.instance or self.instance.date_time != value:
-                    raise serializers.ValidationError("La date et l'heure du match ne peuvent pas être dans le passé.")
+                    raise serializers.ValidationError("La date choisie est déjà passée. Veuillez choisir une date et une heure à venir.")
         return value
 
     def create(self, validated_data):
@@ -1030,7 +1030,7 @@ class RegisterSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError({"password": "Les mots de passe ne correspondent pas."})
 
         if User.objects.filter(email=attrs['email']).exists():
-            raise serializers.ValidationError({"email": "Un utilisateur avec cet e-mail existe déjà."})
+            raise serializers.ValidationError({"email": "Un compte existe déjà avec cette adresse e-mail."})
 
         return attrs
 
@@ -1067,7 +1067,7 @@ class LoginSerializer(serializers.Serializer):
         username = attrs.get('username')
 
         if not email and not username:
-            raise serializers.ValidationError("L'e-mail ou le nom d'utilisateur doit être fourni.")
+            raise serializers.ValidationError("Veuillez indiquer votre adresse e-mail ou votre nom d'utilisateur.")
 
         return attrs
 

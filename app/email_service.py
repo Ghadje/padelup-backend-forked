@@ -73,12 +73,12 @@ def send_booking_confirmation_fr(user, booking):
     start_time = booking.start_time.strftime('%H:%M')
     end_time = booking.end_time.strftime('%H:%M')
 
-    subject = f'Réservation Confirmée - {club_name}'
+    subject = f'Réservation confirmée - {club_name}'
     html_content = f"""
     <div style="font-family: 'Inter', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f8fafc; padding: 24px;">
         <div style="background: #094A73; color: white; padding: 24px; border-radius: 16px 16px 0 0; text-align: center;">
             <h1 style="margin: 0; font-size: 24px;">PadelUp</h1>
-            <p style="margin: 8px 0 0; opacity: 0.9;">Confirmation de Réservation</p>
+            <p style="margin: 8px 0 0; opacity: 0.9;">Confirmation de réservation</p>
         </div>
         <div style="background: white; padding: 24px; border-radius: 0 0 16px 16px;">
             <p>Bonjour <strong>{user.first_name or user.username}</strong>,</p>
@@ -408,6 +408,24 @@ def send_match_ended_email(user, match):
     date_str = local_dt.strftime('%d/%m/%Y à %H:%M')
     
     subject = f'PadelUp - Match terminé ({club_name})'
+
+    # Organizer played alone: nobody to rate, they win by default.
+    is_solo = not match.participants.filter(status='confirmed').exclude(user=match.organizer).exists()
+    if is_solo:
+        next_steps = """
+            <p style="margin: 16px 0;"><strong>🏆 Victoire par défaut</strong></p>
+            <p>Vous étiez le seul joueur de ce match : la victoire vous revient automatiquement. Invitez des joueurs à vos prochains matchs pour pouvoir déclarer les vainqueurs.</p>
+        """
+    else:
+        next_steps = """
+            <p style="margin: 16px 0;"><strong>⭐ Évaluez vos coéquipiers et adversaires :</strong></p>
+            <p>Ouvrez l'application PadelUp dès maintenant pour noter le fair-play et le niveau de vos partenaires.</p>
+
+            <p style="color: #6b7280; font-size: 13px; margin-top: 24px;">
+                <em>Note : Vous disposez de 48 heures pour enregistrer les scores et évaluer les joueurs. Passé ce délai, le résultat par défaut sera appliqué.</em>
+            </p>
+        """
+
     html_content = f"""
     <div style="font-family: 'Inter', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f8fafc; padding: 24px;">
         <div style="background: #094A73; color: white; padding: 24px; border-radius: 16px 16px 0 0; text-align: center;">
@@ -424,13 +442,7 @@ def send_match_ended_email(user, match):
                 <p style="margin: 4px 0;"><strong>Date & Heure :</strong> {date_str}</p>
                 <p style="margin: 4px 0;"><strong>Organisateur :</strong> {match.organizer.username}</p>
             </div>
-
-            <p style="margin: 16px 0;"><strong>⭐ Évaluez vos coéquipiers et adversaires :</strong></p>
-            <p>Ouvrez l'application PadelUp dès maintenant pour noter le fair-play et le niveau de vos partenaires.</p>
-            
-            <p style="color: #6b7280; font-size: 13px; margin-top: 24px;">
-                <em>Note : Vous disposez de 48 heures pour enregistrer les scores et évaluer les joueurs. Passé ce délai, le résultat par défaut sera appliqué.</em>
-            </p>
+{next_steps}
             <p style="color: #6b7280; font-size: 14px; margin-top: 16px;">L'équipe PadelUp</p>
         </div>
     </div>
