@@ -1263,6 +1263,18 @@ class AppVersion(models.Model):
             )
         return config
 
+
+class MaintenanceRun(models.Model):
+    """Last run of each periodic maintenance task (one row per task, see retention.py)."""
+    name = models.CharField(max_length=50, unique=True)
+    started_at = models.DateTimeField(null=True, blank=True)
+    finished_at = models.DateTimeField(null=True, blank=True)
+    result = models.JSONField(default=dict, blank=True)
+    error = models.TextField(blank=True, default='')
+
+    def __str__(self):
+        return f"{self.name} (last run {self.finished_at})"
+
 from django.dispatch import receiver
 
 @receiver(post_save, sender=User)

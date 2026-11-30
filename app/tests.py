@@ -198,3 +198,111 @@ class CancelledMatchTests(TestCase):
         email.assert_not_called()   # the app doesn't wait on SMTP
         notify.assert_not_called()  # nor on push
         background.assert_called_once()
+
+
+class DataRetentionTests(TestCase):
+    """Logs and short-lived records are deleted once past their retention."""
+
+    def setUp(self):
+        from app.models import Notification
+        self.user = User.objects.create_user('retention', 'retention@example.com', 'pw')
+        self.notification_type = Notification._meta.get_field('type').choices[0][0]
+
+    def _age(self, model, obj, field, days):
+        model.objects.filter(pk=obj.pk).update(**{field: timezone.now() - timedelta(days=days)})
+
+    def test_cleanup_deletes_only_expired_rows(self):
+        from app.models import DeviceToken, EmailVerificationCode, MaintenanceRun, Notification
+        from app.retention import CLEANUP_TASK, run_cleanup
+
+        old_note = Notification.objects.create(user=self.user, type=self.notification_type, message='old')
+        new_note = Notification.objects.create(user=self.user, type=self.notification_type, message='new')
+        self._age(Notification, old_note, 'created_at', 120)
+        old_code = EmailVerificationCode.objects.create(user=self.user, code='123456')
+        self._age(EmailVerificationCode, old_code, 'created_at', 8)
+        stale = DeviceToken.objects.create(user=self.user, token='stale-token')
+        active = DeviceToken.objects.create(user=self.user, token='active-token')
+        self._age(DeviceToken, stale, 'updated_at', 151)
+        self._age(DeviceToken, active, 'updated_at', 30)
+
+        results = run_cleanup()
+
+        self.assertEqual(results['notifications'], 1)
+        self.assertEqual(results['email_verification_codes'], 1)
+        self.assertEqual(results['stale_device_tokens'], 1)
+        self.assertTrue(Notification.objects.filter(pk=new_note.pk).exists())
+        self.assertTrue(DeviceToken.objects.filter(pk=active.pk).exists())
+        self.assertFalse(DeviceToken.objects.filter(pk=stale.pk).exists())
+        run = MaintenanceRun.objects.get(name=CLEANUP_TASK)
+        self.assertIsNotNone(run.finished_at)
+        self.assertEqual(run.result['notifications'], 1)
+
+    def test_dry_run_deletes_nothing(self):
+        from app.models import Notification
+        from app.retention import run_cleanup
+
+        note = Notification.objects.create(user=self.user, type=self.notification_type, message='old')
+        self._age(Notification, note, 'created_at', 120)
+
+        self.assertEqual(run_cleanup(dry_run=True)['notifications'], 1)
+        self.assertTrue(Notification.objects.filter(pk=note.pk).exists())
+
+    def test_daily_run_is_claimed_once_a_day(self):
+        from app.models import MaintenanceRun
+        from app.retention import CLEANUP_TASK, _claim_daily_run
+
+        self.assertTrue(_claim_daily_run())
+        self.assertFalse(_claim_daily_run())  # another worker, same day
+        MaintenanceRun.objects.filter(name=CLEANUP_TASK).update(started_at=timezone.now() - timedelta(hours=25))
+        self.assertTrue(_claim_daily_run())
+
+
+class DashboardAnalyticsTests(TestCase):
+    """Dashboard home endpoints: admins see everything, managers their clubs."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user('boss', 'boss@example.com', 'pw', is_staff=True)
+        self.manager = User.objects.create_user('manager', 'manager@example.com', 'pw')
+        self.manager.profile.role = 'manager'
+        self.manager.profile.save()
+        self.player = User.objects.create_user('player', 'player@example.com', 'pw')
+        club = dict(address='1 rue du Padel', city='Alger', postal_code='16000', latitude=36.75,
+                    longitude=3.05, phone='0000000000', email='club@example.com')
+        self.mine = Club.objects.create(name='Mine', manager=self.manager, **club)
+        self.other = Club.objects.create(name='Other', **club)
+        when = timezone.now() + timedelta(days=1)
+        for club_obj, count in ((self.mine, 2), (self.other, 3)):
+            for i in range(count):
+                Match.objects.create(title=f'{club_obj.name} {i}', club=club_obj, organizer=self.player, date_time=when)
+        self.client = APIClient()
+
+    def test_access_by_role(self):
+        self.client.force_authenticate(self.player)
+        self.assertEqual(self.client.get('/api/admin/dashboard/analytics/').status_code, 403)
+        self.assertEqual(self.client.get('/api/admin/dashboard/system/').status_code, 403)
+
+        self.client.force_authenticate(self.manager)
+        self.assertEqual(self.client.get('/api/admin/dashboard/analytics/').status_code, 200)
+        self.assertEqual(self.client.get('/api/admin/dashboard/system/').status_code, 403)
+
+    @patch('app.dashboard_analytics._external_checks', return_value={'certificates': [], 'domain': {}})
+    def test_admin_sees_everything(self, _checks):
+        self.client.force_authenticate(self.admin)
+        analytics = self.client.get('/api/admin/dashboard/analytics/?refresh=1')
+        system = self.client.get('/api/admin/dashboard/system/?refresh=1')
+
+        self.assertEqual(analytics.status_code, 200)
+        self.assertEqual(analytics.data['matches']['total'], 5)
+        self.assertEqual(len(analytics.data['matches']['created_per_week']), 12)
+        self.assertEqual(analytics.data['users']['total'], 3)
+        self.assertEqual(system.status_code, 200)
+        self.assertIn('rules', system.data['maintenance'])
+
+    def test_manager_sees_only_their_clubs(self):
+        self.client.force_authenticate(self.manager)
+        data = self.client.get('/api/admin/dashboard/analytics/?refresh=1').data
+
+        self.assertEqual(data['matches']['total'], 2)
+        self.assertEqual([c['name'] for c in data['matches']['top_clubs']], ['Mine'])
+        self.assertIsNone(data['users'])
+        self.assertIsNone(data['platforms'])

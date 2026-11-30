@@ -11,6 +11,7 @@ https://docs.djangoproject.com/en/4.2/ref/settings/
 """
 
 import os
+import sys
 import dj_database_url
 from pathlib import Path
 
@@ -104,6 +105,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
+    # Runs the daily data cleanup (old logs, codes, notifications), see app/retention.py.
+    'app.retention.MaintenanceMiddleware',
 ]
 
 
@@ -197,6 +200,13 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 MEDIA_URL = '/media/'
+
+# Daily automatic cleanup of old logs and short-lived records (app/retention.py).
+# Off while running tests; set DATA_CLEANUP_AUTO=false to pause it in production.
+DATA_CLEANUP_AUTO = (
+    os.environ.get('DATA_CLEANUP_AUTO', 'true').lower() == 'true'
+    and 'test' not in sys.argv[1:2]
+)
 
 # Logging - ensure errors are visible in Render logs
 LOGGING = {
