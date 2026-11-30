@@ -1,6 +1,5 @@
 import base64
 import logging
-import threading
 import traceback
 import requests as http_requests
 
@@ -9,7 +8,7 @@ from django.contrib.auth import authenticate, login, logout
 logger = logging.getLogger(__name__)
 from django.contrib.auth.models import User
 from django.shortcuts import get_object_or_404
-from django.db import connection, models, transaction
+from django.db import models, transaction
 from django.db.models import Q, Avg, Count, Case, When, IntegerField, Value
 from django.db.models.functions import Concat
 from django.utils import timezone
@@ -43,22 +42,6 @@ def _upload_image_to_freeimage(uploaded_file):
     except Exception as e:
         logger.warning(f"Freeimage upload failed: {e}")
     return None
-
-
-def run_in_background(func, *args, **kwargs):
-    """Run slow side effects (emails, push notifications) after the response
-    is sent, so the client never waits on SMTP or FCM. A slow mail server
-    used to make requests time out on the phone after the data was saved."""
-    def runner():
-        try:
-            func(*args, **kwargs)
-        except Exception:
-            logger.exception("Background task %s failed", getattr(func, '__name__', func))
-        finally:
-            # The thread got its own DB connection; don't leave it open.
-            connection.close()
-
-    threading.Thread(target=runner, daemon=True).start()
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -116,6 +99,7 @@ class IsManagerUserRole(permissions.BasePermission):
 
 import random
 
+from .background import run_in_background
 from .models import (
     Profile, PlayerStats, Club, Court, Booking, Match, MatchParticipant,
     MatchMessage, MatchComment, Rating, CourtRating, Notification, DeviceToken, CommunityPost,

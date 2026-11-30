@@ -8,6 +8,8 @@ from datetime import datetime
 from django.utils import timezone
 import pytz
 
+from .background import run_in_background
+
 
 def avatar_upload_path(instance, filename):
     return f'avatars/{instance.user.username}/{filename}'
@@ -556,6 +558,11 @@ class Match(models.Model):
         self.end_notification_sent = True
         self.save(update_fields=['end_notification_sent'])
 
+        # This runs inside page loads (match list, match page, pending check):
+        # send the emails and pushes without making the app wait.
+        run_in_background(self._send_end_of_match_notifications)
+
+    def _send_end_of_match_notifications(self):
         try:
             from .email_service import send_match_ended_email
             from .fcm_service import create_notification
@@ -624,6 +631,10 @@ class Match(models.Model):
         # Set creator as winner
         self.mark_winners([self.organizer.id], [])
 
+        # Also runs inside page loads: don't make the app wait on emails.
+        run_in_background(self._send_auto_resolved_notifications)
+
+    def _send_auto_resolved_notifications(self):
         try:
             from .email_service import send_match_auto_resolved_email
             from .fcm_service import create_notification

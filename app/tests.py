@@ -82,6 +82,46 @@ class MatchCreateTests(TestCase):
         background.assert_called_once()
 
 
+class EndOfMatchNotificationTests(TestCase):
+    """The end-of-match check runs inside page loads (match list, match page,
+    pending check), so it must not make the app wait on emails."""
+
+    def setUp(self):
+        self.organizer = User.objects.create_user('orga', 'orga@example.com', 'pw')
+        self.player = User.objects.create_user('yass', 'yass@example.com', 'pw')
+        club = Club.objects.create(
+            name='Club', address='1 rue du Padel', city='Alger', postal_code='16000',
+            latitude=36.75, longitude=3.05, phone='0000000000', email='club@example.com',
+        )
+        # Ended an hour ago.
+        self.match = Match.objects.create(
+            title='Padel du jeudi', club=club, organizer=self.organizer,
+            date_time=timezone.now() - timedelta(hours=2), duration=60,
+        )
+        MatchParticipant.objects.create(match=self.match, user=self.player, status='confirmed')
+
+    @patch('app.email_service.send_match_ended_email')
+    @patch('app.models.run_in_background')
+    def test_ending_a_match_does_not_email_during_the_request(self, background, email):
+        self.match.update_status()
+
+        self.match.refresh_from_db()
+        self.assertEqual(self.match.status, 'completed')
+        self.assertTrue(self.match.end_notification_sent)
+        email.assert_not_called()  # the page load doesn't wait on SMTP
+        background.assert_called_once()
+
+    @patch('app.fcm_service.create_notification')
+    @patch('app.email_service.send_match_ended_email')
+    @patch('app.models.run_in_background', _run_now)
+    def test_every_player_is_emailed_once(self, email, _notify):
+        self.match.update_status()
+        self.match.update_status()  # a second page load must not resend
+
+        emailed = sorted(c.args[0].username for c in email.call_args_list)
+        self.assertEqual(emailed, ['orga', 'yass'])
+
+
 class CancelledMatchTests(TestCase):
     """A cancelled match must never lead to the "declare the winner" flow,
     and cancelling must not notify the person who did it."""
