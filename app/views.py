@@ -1,5 +1,6 @@
 import base64
 import logging
+import threading
 import traceback
 import requests as http_requests
 
@@ -8,7 +9,7 @@ from django.contrib.auth import authenticate, login, logout
 logger = logging.getLogger(__name__)
 from django.contrib.auth.models import User
 from django.shortcuts import get_object_or_404
-from django.db import models
+from django.db import connection, models, transaction
 from django.db.models import Q, Avg, Count, Case, When, IntegerField, Value
 from django.db.models.functions import Concat
 from django.utils import timezone
@@ -42,6 +43,22 @@ def _upload_image_to_freeimage(uploaded_file):
     except Exception as e:
         logger.warning(f"Freeimage upload failed: {e}")
     return None
+
+
+def run_in_background(func, *args, **kwargs):
+    """Run slow side effects (emails, push notifications) after the response
+    is sent, so the client never waits on SMTP or FCM. A slow mail server
+    used to make requests time out on the phone after the data was saved."""
+    def runner():
+        try:
+            func(*args, **kwargs)
+        except Exception:
+            logger.exception("Background task %s failed", getattr(func, '__name__', func))
+        finally:
+            # The thread got its own DB connection; don't leave it open.
+            connection.close()
+
+    threading.Thread(target=runner, daemon=True).start()
 
 from rest_framework.views import APIView
 from rest_framework.response import Response
@@ -1631,54 +1648,86 @@ class MatchListView(APIView):
 
         serializer = MatchSerializer(data=request.data)
         if serializer.is_valid():
-            match = serializer.save(organizer=request.user)
+            with transaction.atomic():
+                # Lock the organizer's row so two submissions of theirs can't
+                # both pass the duplicate check before either is saved.
+                list(User.objects.select_for_update().filter(pk=request.user.pk))
 
-            # Auto-compute dual grille skill levels
-            eval_type = match.evaluation_type or 'new'
-            if eval_type == 'new':
-                match.min_skill_level_new = match.min_skill_level
-                match.max_skill_level_new = match.max_skill_level
-                match.min_skill_level_old = max(1, round(match.min_skill_level * 10 / 8))
-                match.max_skill_level_old = max(1, round(match.max_skill_level * 10 / 8))
-            else:
-                match.min_skill_level_old = match.min_skill_level
-                match.max_skill_level_old = match.max_skill_level
-                match.min_skill_level_new = max(1, round(match.min_skill_level * 8 / 10))
-                match.max_skill_level_new = max(1, round(match.max_skill_level * 8 / 10))
-            match.save()
+                duplicate = self._find_recent_duplicate(request.user, serializer.validated_data)
+                if duplicate:
+                    # A retry (e.g. after the app timed out): return the match
+                    # that was already created instead of creating it again.
+                    data = MatchSerializer(duplicate, context={'request': request}).data
+                    return Response(data, status=status.HTTP_200_OK)
+
+                match = serializer.save(organizer=request.user)
+
+                # Auto-compute dual grille skill levels
+                eval_type = match.evaluation_type or 'new'
+                if eval_type == 'new':
+                    match.min_skill_level_new = match.min_skill_level
+                    match.max_skill_level_new = match.max_skill_level
+                    match.min_skill_level_old = max(1, round(match.min_skill_level * 10 / 8))
+                    match.max_skill_level_old = max(1, round(match.max_skill_level * 10 / 8))
+                else:
+                    match.min_skill_level_old = match.min_skill_level
+                    match.max_skill_level_old = match.max_skill_level
+                    match.min_skill_level_new = max(1, round(match.min_skill_level * 8 / 10))
+                    match.max_skill_level_new = max(1, round(match.max_skill_level * 8 / 10))
+                match.save()
 
             # Pass context when serializing the response
             response_serializer = MatchSerializer(match, context={'request': request})
 
-            # Send confirmation email to match organizer
-            try:
-                send_match_creation_confirmation(request.user, match)
-            except Exception as e:
-                logger.error(f"Failed to send match creation email: {e}")
-
-            # If match is created publicly, notify all friends of the creator
-            if match.is_public:
-                try:
-                    creator_name = get_user_display_name(request.user)
-                    friendships = Friendship.objects.filter(
-                        Q(user1=request.user) | Q(user2=request.user)
-                    ).select_related('user1', 'user2')
-                    friends = [f.user2 if f.user1 == request.user else f.user1 for f in friendships]
-                    for friend in friends:
-                        create_notification(
-                            user=friend,
-                            notification_type='public_match_created',
-                            match=match,
-                            message=f'{creator_name} vient de créer un match public : "{match.title}". Rejoignez la partie !',
-                            target='mobile',
-                            title=f"Nouveau match de {creator_name}",
-                            data={'match_id': str(match.id), 'type': 'public_match_created'}
-                        )
-                except Exception as e:
-                    logger.error(f"Failed to notify friends about public match creation: {e}")
+            # Email + friend pushes can be slow: don't make the app wait.
+            run_in_background(self._notify_match_created, request.user, match)
 
             return Response(response_serializer.data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+    @staticmethod
+    def _find_recent_duplicate(organizer, data):
+        """The same organizer submitting the same match again within a few
+        minutes is a retry, not a new match."""
+        return Match.objects.filter(
+            organizer=organizer,
+            title=data.get('title'),
+            club=data.get('club'),
+            court=data.get('court'),
+            date_time=data.get('date_time'),
+            duration=data.get('duration', 60),
+            created_at__gte=timezone.now() - timedelta(minutes=10),
+        ).exclude(status='cancelled').order_by('-created_at').first()
+
+    @staticmethod
+    def _notify_match_created(organizer, match):
+        """Confirmation email to the organizer, and a push to their friends
+        when the match is public."""
+        try:
+            send_match_creation_confirmation(organizer, match)
+        except Exception as e:
+            logger.error(f"Failed to send match creation email: {e}")
+
+        if not match.is_public:
+            return
+        try:
+            creator_name = get_user_display_name(organizer)
+            friendships = Friendship.objects.filter(
+                Q(user1=organizer) | Q(user2=organizer)
+            ).select_related('user1', 'user2')
+            friends = [f.user2 if f.user1 == organizer else f.user1 for f in friendships]
+            for friend in friends:
+                create_notification(
+                    user=friend,
+                    notification_type='public_match_created',
+                    match=match,
+                    message=f'{creator_name} vient de créer un match public : "{match.title}". Rejoignez la partie !',
+                    target='mobile',
+                    title=f"Nouveau match de {creator_name}",
+                    data={'match_id': str(match.id), 'type': 'public_match_created'}
+                )
+        except Exception as e:
+            logger.error(f"Failed to notify friends about public match creation: {e}")
 
 
 class MatchDetailView(APIView):
@@ -1711,6 +1760,28 @@ class MatchDetailView(APIView):
         except Match.DoesNotExist:
             return Response({'error': 'Ce match est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
+    @staticmethod
+    def _notify_match_cancelled(match, users):
+        """In-app notification + push + email to each player. One failure
+        doesn't stop the others."""
+        for user in users:
+            try:
+                create_notification(
+                    user=user,
+                    notification_type='match_cancelled',
+                    match=match,
+                    message=f'Le match "{match.title}" a été annulé.',
+                    target='mobile',
+                    title="Match annulé"
+                )
+            except Exception as e:
+                logger.error(f"Failed to notify {user.username} of match cancellation: {e}")
+
+            try:
+                send_match_cancelled_email(user, match)
+            except Exception as e:
+                logger.error(f"Failed to send match cancelled email: {e}")
+
     def put(self, request, match_id):
         """Update match (organizer only)"""
         try:
@@ -1738,20 +1809,9 @@ class MatchDetailView(APIView):
                         users_to_notify.add(participant.user)
                 users_to_notify.discard(request.user)
 
-                for user in users_to_notify:
-                    create_notification(
-                        user=user,
-                        notification_type='match_cancelled',
-                        match=match,
-                        message=f'Le match "{match.title}" a été annulé.',
-                        target='mobile',
-                        title="Match annulé"
-                    )
-
-                    try:
-                        send_match_cancelled_email(user, match)
-                    except Exception as e:
-                        logger.error(f"Failed to send match cancelled email: {e}")
+                # Pushes and emails go one player at a time and can be slow:
+                # don't make the app wait (it would time out).
+                run_in_background(self._notify_match_cancelled, match, list(users_to_notify))
 
                 return Response({'message': 'Match annulé.'}, status=status.HTTP_200_OK)
 
