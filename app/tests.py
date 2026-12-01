@@ -491,3 +491,135 @@ class MonitoringTests(TestCase):
             response = self.client.get('/api/admin/dashboard/monitoring/?refresh=1')
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.data['uptime']['error'])
+
+
+class ActivityLogTests(TestCase):
+    """Phase 3: last seen and app versions, failed sign-ins, e-mail log, report."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        from rest_framework.authtoken.models import Token
+        from app import activity
+
+        cache.clear()
+        activity._recent.clear()
+        self.player = User.objects.create_user('lena', 'lena@example.com', 'secret-pw')
+        self.admin = User.objects.create_user('chief', 'chief@example.com', 'pw', is_staff=True)
+        self.token = Token.objects.create(user=self.player)
+        self.client = APIClient()
+
+    def _call(self, user_token=None, **headers):
+        token = user_token or self.token
+        return self.client.get('/api/notifications/', HTTP_AUTHORIZATION=f'Token {token.key}', **headers)
+
+    def test_app_request_records_last_seen_version_and_day(self):
+        from app.models import DailyActiveUser, UserActivity
+
+        self.assertEqual(self._call(HTTP_X_APP_VERSION='1.0.7', HTTP_X_APP_PLATFORM='ios').status_code, 200)
+        activity = UserActivity.objects.get(user=self.player)
+        self.assertEqual((activity.app_platform, activity.app_version), ('ios', '1.0.7'))
+        self.assertIsNotNone(activity.app_seen_at)
+        self.assertIsNone(activity.web_seen_at)
+        self.assertEqual(list(DailyActiveUser.objects.values_list('source', flat=True)), ['ios'])
+
+        # Within 5 minutes, same client: no new write.
+        first_seen = activity.last_seen_at
+        self._call(HTTP_X_APP_VERSION='1.0.7', HTTP_X_APP_PLATFORM='ios')
+        self.assertEqual(UserActivity.objects.get(user=self.player).last_seen_at, first_seen)
+
+        # An app update is written straight away.
+        self._call(HTTP_X_APP_VERSION='1.0.8', HTTP_X_APP_PLATFORM='ios')
+        self.assertEqual(UserActivity.objects.get(user=self.player).app_version, '1.0.8')
+        self.assertEqual(DailyActiveUser.objects.count(), 1)
+
+    def test_browser_and_old_app_are_told_apart(self):
+        from rest_framework.authtoken.models import Token
+        from app.models import DailyActiveUser, UserActivity
+
+        self._call(HTTP_ORIGIN='https://www.padel-up.io')
+        self.assertIsNotNone(UserActivity.objects.get(user=self.player).web_seen_at)
+
+        old_app_user = User.objects.create_user('old', 'old@example.com', 'pw')
+        self._call(Token.objects.create(user=old_app_user))
+        old = UserActivity.objects.get(user=old_app_user)
+        self.assertEqual((old.app_platform, old.app_version), ('', ''))
+        self.assertEqual(dict(DailyActiveUser.objects.values_list('user__username', 'source')),
+                         {'lena': 'web', 'old': 'app'})
+
+    def test_anonymous_requests_record_nothing(self):
+        from app.models import UserActivity
+
+        self.client.get('/api/app-version/')
+        self.assertFalse(UserActivity.objects.exists())
+
+    def test_failed_sign_ins_are_logged(self):
+        from app.models import FailedLogin
+
+        self.client.post('/api/auth/login/', {'username': 'lena', 'password': 'nope'},
+                         format='json', HTTP_X_REAL_IP='203.0.113.9')
+        self.client.post('/api/auth/login/', {'username': 'ghost@example.com', 'password': 'nope'}, format='json')
+        self.client.post('/api/auth/password-reset/confirm/',
+                         {'email': 'lena@example.com', 'code': '000000', 'new_password': 'long-enough-1'}, format='json')
+        self.client.post('/api/auth/login/', {'username': 'lena', 'password': 'secret-pw'}, format='json')
+
+        rows = list(FailedLogin.objects.order_by('id').values_list('method', 'reason', 'user__username', 'ip_address'))
+        self.assertEqual(rows[0], ('password', 'wrong_password', 'lena', '203.0.113.9'))
+        self.assertEqual(rows[1][:3], ('password', 'unknown_account', None))
+        self.assertEqual(rows[2][:3], ('reset_code', 'wrong_code', 'lena'))
+        self.assertEqual(len(rows), 3)  # the successful sign-in is not logged
+
+    def test_sent_and_failed_emails_are_logged(self):
+        from smtplib import SMTPServerDisconnected
+        from app.email_service import send_welcome_email
+        from app.models import EmailLog
+
+        self.assertTrue(send_welcome_email(self.player))
+        with patch('app.email_service.EmailMultiAlternatives.send', side_effect=SMTPServerDisconnected('gone')):
+            self.assertFalse(send_welcome_email(self.player))
+
+        rows = list(EmailLog.objects.order_by('id').values_list('kind', 'success', 'user__username', 'error'))
+        self.assertEqual(rows[0], ('welcome', True, 'lena', ''))
+        self.assertEqual(rows[1], ('welcome', False, 'lena', 'SMTPServerDisconnected: gone'))
+
+    def test_report_for_admins_only(self):
+        from app.models import AppVersion, EmailLog, FailedLogin
+        from app.activity import record_activity
+
+        AppVersion.objects.create(platform='all', min_version='1.0.5', latest_version='1.0.7')
+        record_activity(self.player.pk, 'android', 'android', '1.0.4')
+        record_activity(self.admin.pk, 'web')
+        FailedLogin.objects.create(method='password', reason='wrong_password', user=self.player, ip_address='198.51.100.7')
+        EmailLog.objects.create(kind='welcome', success=True, user=self.player)
+
+        self.client.force_authenticate(self.player)
+        self.assertEqual(self.client.get('/api/admin/dashboard/activity/').status_code, 403)
+
+        self.client.force_authenticate(self.admin)
+        data = self.client.get('/api/admin/dashboard/activity/?refresh=1').data
+        self.assertEqual(data['active_users']['today'], 2)
+        self.assertEqual(len(data['active_users']['per_day']), 30)
+        self.assertEqual(data['app_versions']['versions'], [
+            {'platform': 'android', 'version': '1.0.4', 'users': 1, 'below_minimum': True, 'is_latest': False},
+        ])
+        self.assertEqual(data['security']['failed_24h'], 1)
+        self.assertEqual(data['security']['top_ips'][0]['ip'], '198.51.100.7')
+        self.assertEqual([s['username'] for s in data['security']['staff']], ['chief'])
+        self.assertEqual(data['emails']['last_24h'], {'sent': 1, 'failed': 0})
+        self.assertEqual(data['emails']['daily_limit'], 100)
+
+    def test_logs_are_cleaned_up_after_5_months(self):
+        from app.models import DailyActiveUser, EmailLog, FailedLogin
+        from app.retention import run_cleanup
+
+        old = timezone.now() - timedelta(days=151)
+        failed = FailedLogin.objects.create(method='password', reason='unknown_account')
+        email = EmailLog.objects.create(kind='welcome', success=True)
+        FailedLogin.objects.filter(pk=failed.pk).update(created_at=old)
+        EmailLog.objects.filter(pk=email.pk).update(created_at=old)
+        DailyActiveUser.objects.create(day=timezone.localdate(old), user=self.player, source='ios')
+        DailyActiveUser.objects.create(day=timezone.localdate(), user=self.player, source='ios')
+
+        results = run_cleanup()
+
+        self.assertEqual((results['failed_logins'], results['email_log'], results['daily_active_users']), (1, 1, 1))
+        self.assertEqual(DailyActiveUser.objects.count(), 1)

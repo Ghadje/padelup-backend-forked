@@ -107,6 +107,8 @@ MIDDLEWARE = [
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
     # Runs the daily data cleanup (old logs, codes, notifications), see app/retention.py.
     'app.retention.MaintenanceMiddleware',
+    # Last seen, daily active users and app versions, see app/activity.py.
+    'app.activity.ActivityMiddleware',
 ]
 
 

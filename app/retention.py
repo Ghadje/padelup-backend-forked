@@ -57,6 +57,13 @@ RULES = [
                   'Push tokens of devices inactive for 5 months'),
     RetentionRule('expired_sessions', 'sessions.Session', 'expire_date', 0,
                   'Expired login sessions'),
+    # Activity and security logs (activity.py).
+    RetentionRule('failed_logins', 'app.FailedLogin', 'created_at', LOG_RETENTION_DAYS,
+                  'Failed sign-ins and wrong codes'),
+    RetentionRule('email_log', 'app.EmailLog', 'created_at', LOG_RETENTION_DAYS,
+                  'Sent e-mails log'),
+    RetentionRule('daily_active_users', 'app.DailyActiveUser', 'day', LOG_RETENTION_DAYS,
+                  'Daily active users'),
 ]
 
 

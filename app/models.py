@@ -1275,6 +1275,69 @@ class MaintenanceRun(models.Model):
     def __str__(self):
         return f"{self.name} (last run {self.finished_at})"
 
+
+# --- Activity and security logs (see activity.py; retention rules in retention.py) ---
+
+class UserActivity(models.Model):
+    """When a user last used PadelUp and which app version they had (one row per user)."""
+    user = models.OneToOneField(User, on_delete=models.CASCADE, primary_key=True, related_name='activity')
+    last_seen_at = models.DateTimeField(db_index=True)
+    app_seen_at = models.DateTimeField(null=True, blank=True, db_index=True)
+    web_seen_at = models.DateTimeField(null=True, blank=True)
+    # Sent by the app from version 1.0.7; empty for older versions.
+    app_platform = models.CharField(max_length=10, blank=True, default='')
+    app_version = models.CharField(max_length=20, blank=True, default='')
+
+    def __str__(self):
+        return f"{self.user_id} last seen {self.last_seen_at}"
+
+
+class DailyActiveUser(models.Model):
+    """One row per user per day they used PadelUp."""
+    SOURCES = [('ios', 'iOS'), ('android', 'Android'), ('app', 'App (version too old to tell)'), ('web', 'Web')]
+
+    day = models.DateField(db_index=True)
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='+')
+    source = models.CharField(max_length=10, choices=SOURCES)
+
+    class Meta:
+        constraints = [models.UniqueConstraint(fields=['day', 'user'], name='unique_daily_active_user')]
+
+
+class FailedLogin(models.Model):
+    """A failed sign-in, or a wrong reset/confirmation code."""
+    METHODS = [
+        ('password', 'Password'),
+        ('google', 'Google'),
+        ('apple', 'Apple'),
+        ('reset_code', 'Password reset code'),
+        ('verify_code', 'Email confirmation code'),
+    ]
+    REASONS = [
+        ('wrong_password', 'Wrong password'),
+        ('unknown_account', 'Unknown account'),
+        ('inactive_account', 'Inactive account'),
+        ('invalid_token', 'Invalid Google/Apple token'),
+        ('wrong_code', 'Wrong or expired code'),
+    ]
+
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    method = models.CharField(max_length=20, choices=METHODS)
+    reason = models.CharField(max_length=20, choices=REASONS)
+    # The account targeted, when it exists. What was typed is never stored:
+    # people sometimes type their password in the e-mail field.
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    ip_address = models.GenericIPAddressField(null=True, blank=True)
+
+
+class EmailLog(models.Model):
+    """One e-mail the backend tried to send."""
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+    kind = models.CharField(max_length=40)
+    success = models.BooleanField()
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True, related_name='+')
+    error = models.CharField(max_length=300, blank=True, default='')
+
 from django.dispatch import receiver
 
 @receiver(post_save, sender=User)

@@ -49,7 +49,7 @@ def send_booking_confirmation(user, booking):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='booking_confirmation', user=user)
 
 
 def send_booking_confirmation_fr(user, booking):
@@ -97,7 +97,7 @@ def send_booking_confirmation_fr(user, booking):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='booking_confirmation', user=user)
 
 
 def _format_match_details(match):
@@ -197,7 +197,7 @@ def send_match_creation_confirmation(user, match):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='match_created', user=user)
 
 
 def send_match_join_confirmation(user, match):
@@ -229,7 +229,7 @@ def send_match_join_confirmation(user, match):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='match_joined', user=user)
 
 
 def send_player_joined_organizer_email(organizer, player, match):
@@ -260,7 +260,7 @@ def send_player_joined_organizer_email(organizer, player, match):
     </div>
     """
 
-    return _send_email(organizer.email, subject, html_content)
+    return _send_email(organizer.email, subject, html_content, kind='player_joined', user=organizer)
 
 
 def send_player_kicked_email(player, match, organizer=None):
@@ -290,7 +290,7 @@ def send_player_kicked_email(player, match, organizer=None):
     </div>
     """
 
-    return _send_email(player.email, subject, html_content)
+    return _send_email(player.email, subject, html_content, kind='player_removed', user=player)
 
 
 def send_match_cancelled_email(user, match):
@@ -319,7 +319,7 @@ def send_match_cancelled_email(user, match):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='match_cancelled', user=user)
 
 
 def send_welcome_email(user):
@@ -347,7 +347,7 @@ def send_welcome_email(user):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='welcome', user=user)
 
 
 def send_password_reset_email(user, code):
@@ -371,7 +371,7 @@ def send_password_reset_email(user, code):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='password_reset', user=user)
 
 
 def send_verification_email(user, code):
@@ -395,7 +395,7 @@ def send_verification_email(user, code):
     </div>
     """
 
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='email_confirmation', user=user)
 
 
 def send_match_ended_email(user, match):
@@ -447,7 +447,7 @@ def send_match_ended_email(user, match):
         </div>
     </div>
     """
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='match_ended', user=user)
 
 
 def send_match_auto_resolved_email(user, match, is_organizer=False):
@@ -492,11 +492,14 @@ def send_match_auto_resolved_email(user, match, is_organizer=False):
         </div>
     </div>
     """
-    return _send_email(user.email, subject, html_content)
+    return _send_email(user.email, subject, html_content, kind='match_auto_resolved', user=user)
 
 
-def _send_email(to_email, subject, html_content):
-    """Send an email using Django's configured mail backend"""
+def _send_email(to_email, subject, html_content, kind='other', user=None):
+    """Send an email using Django's configured mail backend, and log the attempt
+    (kind and outcome, for the dashboard; see activity.record_email)."""
+    from .activity import record_email
+
     try:
         text_content = strip_tags(html_content)
         msg = EmailMultiAlternatives(
@@ -508,7 +511,9 @@ def _send_email(to_email, subject, html_content):
         msg.attach_alternative(html_content, "text/html")
         msg.send()
         print(f'Email sent to {to_email}')
+        record_email(kind, True, user)
         return True
     except Exception as e:
         print(f'Failed to send email to {to_email}: {e}')
+        record_email(kind, False, user, error=f'{type(e).__name__}: {e}')
         return False

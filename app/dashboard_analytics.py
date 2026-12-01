@@ -2,6 +2,8 @@
 
 GET /api/admin/dashboard/analytics/  admins (everything) and managers (their clubs)
 GET /api/admin/dashboard/system/     admins only
+GET /api/admin/dashboard/activity/   admins only: active users, app versions,
+                                     failed sign-ins, staff accounts, e-mails
 
 Results are cached a few minutes; add ?refresh=1 to recompute.
 """
@@ -21,8 +23,8 @@ from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.cache import cache
 from django.db import connection
-from django.db.models import Count, Q, Sum
-from django.db.models.functions import ExtractHour, ExtractIsoWeekDay, TruncMonth, TruncWeek
+from django.db.models import Count, Max, Min, Q, Sum
+from django.db.models.functions import ExtractHour, ExtractIsoWeekDay, TruncDate, TruncMonth, TruncWeek
 from django.utils import timezone
 from rest_framework import status
 from rest_framework.authentication import SessionAuthentication, TokenAuthentication
@@ -30,7 +32,10 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from .models import Booking, DeviceToken, MaintenanceRun, Match, Profile
+from .models import (
+    AppVersion, Booking, DailyActiveUser, DeviceToken, EmailLog, FailedLogin, MaintenanceRun, Match, Profile,
+    UserActivity,
+)
 from .retention import CLEANUP_INTERVAL, CLEANUP_TASK, RULES
 
 logger = logging.getLogger(__name__)
@@ -426,6 +431,182 @@ def compute_system_health(refresh=False):
     }
 
 
+# --- Users, security and e-mails (logs written by activity.py) -------------------
+
+ACTIVITY_DAYS = 30  # daily charts cover the last 30 days
+ACTIVITY_CACHE_SECONDS = 2 * 60
+STAFF_IDLE_DAYS = 90  # admin accounts unused this long should be disabled
+# Resend's free plan: 100 e-mails a day, 3,000 a month. 0 hides a limit.
+EMAIL_DAILY_LIMIT = int(os.environ.get('EMAIL_DAILY_LIMIT', 100))
+EMAIL_MONTHLY_LIMIT = int(os.environ.get('EMAIL_MONTHLY_LIMIT', 3000))
+
+
+def _version_key(version):
+    parts = [int(p) if p.isdigit() else 0 for p in version.split('+')[0].strip().split('.')[:3]]
+    return tuple(parts + [0] * (3 - len(parts)))
+
+
+def _local_midnight(day):
+    return timezone.make_aware(datetime.combine(day, datetime.min.time()))
+
+
+def _per_day(rows, days, split):
+    """[{day, total, <split value>: n...}] for every day, zeros included."""
+    series = {d: {'day': d.isoformat(), 'total': 0} for d in days}
+    for row in rows:
+        point = series.get(row['day'])
+        if point is None:
+            continue
+        key = split(row)
+        point[key] = point.get(key, 0) + row['n']
+        point['total'] += row['n']
+    return list(series.values())
+
+
+def _active_users(now, today, days):
+    rows = (
+        DailyActiveUser.objects.filter(day__gte=days[0])
+        .values('day', 'source').annotate(n=Count('id')).order_by()
+    )
+    return {
+        'tracking_since': DailyActiveUser.objects.aggregate(first=Min('day'))['first'],
+        'today': DailyActiveUser.objects.filter(day=today).count(),
+        'last_7_days': UserActivity.objects.filter(last_seen_at__gte=now - timedelta(days=7)).count(),
+        'last_30_days': UserActivity.objects.filter(last_seen_at__gte=now - timedelta(days=30)).count(),
+        'per_day': _per_day(rows, days, lambda r: r['source']),
+    }
+
+
+def _app_versions(now):
+    configs = {c.platform: c for c in AppVersion.objects.filter(is_active=True)}
+    rows = (
+        UserActivity.objects.filter(app_seen_at__gte=now - timedelta(days=30))
+        .values('app_platform', 'app_version').annotate(users=Count('user')).order_by()
+    )
+    versions = []
+    for row in rows:
+        version = row['app_version'] or None
+        config = (configs.get(row['app_platform']) or configs.get('all')) if version else None
+        versions.append({
+            'platform': row['app_platform'] or None,
+            'version': version,
+            'users': row['users'],
+            'below_minimum': bool(config and _version_key(version) < _version_key(config.min_version)),
+            'is_latest': bool(config and _version_key(version) >= _version_key(config.latest_version)),
+        })
+    # Most used first; "version unknown" (apps before 1.0.7) last.
+    versions.sort(key=lambda v: (v['version'] is None, -v['users']))
+    return {
+        'users_30d': sum(v['users'] for v in versions),
+        'versions': versions,
+        'requirements': [
+            {'platform': c.platform, 'min_version': c.min_version, 'latest_version': c.latest_version,
+             'force_update': c.force_update}
+            for c in configs.values()
+        ],
+    }
+
+
+def _security(now, days):
+    failed = FailedLogin.objects.all()
+    week_ago = now - timedelta(days=7)
+    recent = failed.filter(created_at__gte=week_ago)
+    per_day = (
+        failed.filter(created_at__gte=_local_midnight(days[0]))
+        .annotate(day=TruncDate('created_at')).values('day', 'method').annotate(n=Count('id')).order_by()
+    )
+    top_ips = (
+        recent.filter(ip_address__isnull=False).values('ip_address')
+        .annotate(attempts=Count('id'), accounts=Count('user', distinct=True), last_at=Max('created_at'))
+        .order_by('-attempts')[:5]
+    )
+    targeted = (
+        recent.filter(user__isnull=False).values('user_id', 'user__username')
+        .annotate(attempts=Count('id'), ips=Count('ip_address', distinct=True), last_at=Max('created_at'))
+        .order_by('-attempts')[:5]
+    )
+
+    staff_users = list(
+        User.objects.filter(Q(is_superuser=True) | Q(is_staff=True) | Q(profile__role__in=['admin', 'manager']))
+        .select_related('profile').order_by('username')
+    )
+    seen = dict(UserActivity.objects.filter(user__in=staff_users).values_list('user_id', 'last_seen_at'))
+    staff = []
+    for u in staff_users:
+        profile_role = getattr(getattr(u, 'profile', None), 'role', None)
+        role = 'superuser' if u.is_superuser else 'admin' if (u.is_staff or profile_role == 'admin') else 'manager'
+        last_seen = max(filter(None, [seen.get(u.id), u.last_login]), default=None)
+        staff.append({
+            'id': u.id,
+            'username': u.username,
+            'name': _display_name(u.first_name, u.last_name, u.username),
+            'role': role,
+            'is_active': u.is_active,
+            'last_seen_at': last_seen,
+        })
+
+    inactive = User.objects.filter(is_active=False)
+    # Never confirmed: inactive, and never signed in or got a token.
+    never_confirmed = inactive.filter(last_login__isnull=True, auth_token__isnull=True, activity__isnull=True)
+    return {
+        'tracking_since': failed.aggregate(first=Min('created_at'))['first'],
+        'failed_24h': failed.filter(created_at__gte=now - timedelta(hours=24)).count(),
+        'failed_7d': recent.count(),
+        'per_day': _per_day(per_day, days, lambda r: r['method']),
+        'by_reason_7d': _counts_by(recent, 'reason'),
+        'top_ips': [
+            {'ip': r['ip_address'], 'attempts': r['attempts'], 'accounts': r['accounts'], 'last_at': r['last_at']}
+            for r in top_ips
+        ],
+        'targeted_accounts': [
+            {'id': r['user_id'], 'username': r['user__username'], 'attempts': r['attempts'], 'ips': r['ips'],
+             'last_at': r['last_at']}
+            for r in targeted
+        ],
+        'staff': staff,
+        'staff_idle_days': STAFF_IDLE_DAYS,
+        'accounts': {
+            'inactive': inactive.count(),
+            'never_confirmed': never_confirmed.count(),
+        },
+    }
+
+
+def _emails(now, days):
+    logs = EmailLog.objects.all()
+    outcome = {'sent': Count('id', filter=Q(success=True)), 'failed': Count('id', filter=Q(success=False))}
+    since = logs.filter(created_at__gte=_local_midnight(days[0]))
+    per_day = since.annotate(day=TruncDate('created_at')).values('day', 'success').annotate(n=Count('id')).order_by()
+    return {
+        'tracking_since': logs.aggregate(first=Min('created_at'))['first'],
+        # Rolling windows, like the provider's quotas.
+        'last_24h': logs.filter(created_at__gte=now - timedelta(hours=24)).aggregate(**outcome),
+        'last_30_days': logs.filter(created_at__gte=now - timedelta(days=30)).aggregate(**outcome),
+        'daily_limit': EMAIL_DAILY_LIMIT or None,
+        'monthly_limit': EMAIL_MONTHLY_LIMIT or None,
+        'per_day': _per_day(per_day, days, lambda r: 'sent' if r['success'] else 'failed'),
+        'by_kind': list(since.values('kind').annotate(**outcome).order_by('-sent', 'kind')),
+        'recent_failures': [
+            {'at': e.created_at, 'kind': e.kind, 'username': e.user.username if e.user else None, 'error': e.error}
+            for e in logs.filter(success=False).select_related('user').order_by('-created_at')[:5]
+        ],
+    }
+
+
+def compute_activity_report():
+    now = timezone.now()
+    today = timezone.localdate(now)
+    days = [today - timedelta(days=i) for i in range(ACTIVITY_DAYS - 1, -1, -1)]
+    return {
+        'generated_at': now,
+        'days': ACTIVITY_DAYS,
+        'active_users': _active_users(now, today, days),
+        'app_versions': _app_versions(now),
+        'security': _security(now, days),
+        'emails': _emails(now, days),
+    }
+
+
 # --- Views ----------------------------------------------------------------------
 
 class DashboardAnalyticsView(APIView):
@@ -465,3 +646,15 @@ class DashboardMonitoringView(APIView):
         if dashboard_role(request.user) != 'admin':
             return Response({'error': 'Accès réservé aux administrateurs.'}, status=status.HTTP_403_FORBIDDEN)
         return Response(monitoring_overview(MONITORED_DOMAIN, refresh=request.query_params.get('refresh') == '1'))
+
+
+class DashboardActivityView(APIView):
+    """Active users, app versions, failed sign-ins, staff accounts and e-mails."""
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        if dashboard_role(request.user) != 'admin':
+            return Response({'error': 'Accès réservé aux administrateurs.'}, status=status.HTTP_403_FORBIDDEN)
+        return Response(_cached('dashboard:activity', ACTIVITY_CACHE_SECONDS, compute_activity_report,
+                                refresh=request.query_params.get('refresh') == '1'))

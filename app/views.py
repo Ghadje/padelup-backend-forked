@@ -99,6 +99,7 @@ class IsManagerUserRole(permissions.BasePermission):
 
 import random
 
+from .activity import record_failed_login
 from .background import run_in_background
 from .models import (
     Profile, PlayerStats, Club, Court, Booking, Match, MatchParticipant,
@@ -189,6 +190,7 @@ class RegisterVerifyView(APIView):
         ).first()
 
         if not verification_code:
+            record_failed_login(request, 'verify_code', 'wrong_code', user)
             return Response({'error': 'Ce code est incorrect ou a expiré. Vérifiez votre e-mail ou demandez un nouveau code.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Activate user
@@ -282,6 +284,7 @@ class LoginView(APIView):
 
             if user:
                 if not user.is_active:
+                    record_failed_login(request, 'password', 'inactive_account', user)
                     return Response({'error': 'Ce compte est désactivé.'}, status=status.HTTP_401_UNAUTHORIZED)
                 login(request, user)
                 token, created = Token.objects.get_or_create(user=user)
@@ -294,8 +297,13 @@ class LoginView(APIView):
 
             # Detailed error explanation
             if user_obj:
+                # authenticate() also returns None for the right password of an
+                # inactive account (Django refuses inactive users).
+                reason = 'wrong_password' if user_obj.is_active else 'inactive_account'
+                record_failed_login(request, 'password', reason, user_obj)
                 return Response({'error': 'Mot de passe incorrect.'}, status=status.HTTP_401_UNAUTHORIZED)
             else:
+                record_failed_login(request, 'password', 'unknown_account')
                 return Response({'error': "Aucun compte n'est associé à cet e-mail ou nom d'utilisateur."}, status=status.HTTP_401_UNAUTHORIZED)
 
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
@@ -317,6 +325,7 @@ class GoogleLoginView(APIView):
                 timeout=10
             )
             if resp.status_code != 200:
+                record_failed_login(request, 'google', 'invalid_token')
                 return Response({'error': 'Impossible de vérifier votre compte Google. Veuillez réessayer.'}, status=status.HTTP_400_BAD_REQUEST)
 
             payload = resp.json()
@@ -503,6 +512,7 @@ class AppleLoginView(APIView):
             }, status=status.HTTP_200_OK)
 
         except jwt.PyJWTError as e:
+            record_failed_login(request, 'apple', 'invalid_token')
             logger.error(f"Apple JWT verification failed: {e}\n{traceback.format_exc()}")
             return Response({'error': "Votre connexion Apple a expiré ou n'est plus valide. Veuillez réessayer."}, status=status.HTTP_400_BAD_REQUEST)
         except Exception as e:
@@ -606,6 +616,7 @@ class PasswordResetConfirmView(APIView):
         ).first()
 
         if not reset_code:
+            record_failed_login(request, 'reset_code', 'wrong_code', user)
             return Response({'detail': 'Ce code est incorrect ou a expiré. Veuillez demander un nouveau code.'}, status=status.HTTP_400_BAD_REQUEST)
 
         # Reset password
