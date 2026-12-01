@@ -1502,7 +1502,10 @@ class MatchListView(APIView):
         my_matches = request.query_params.get('my_matches', '')
         search = request.query_params.get('search', '')  # Add search parameter
         share_code = request.query_params.get('share_code', '')
-        is_dashboard = request.query_params.get('dashboard') == 'true'
+        # Dashboard mode lists every match (private and cancelled ones too,
+        # unpaginated). Only admins and club managers get it; for anyone else
+        # the flag is ignored and they see the normal public feed.
+        is_dashboard = request.query_params.get('dashboard') == 'true' and is_manager_or_admin(request.user)
         is_edited_filter = request.query_params.get('is_edited', '')
 
         # Get blocked user IDs (only if authenticated)

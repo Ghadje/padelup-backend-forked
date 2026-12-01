@@ -646,3 +646,38 @@ class EmailQuotaTests(TestCase):
         with self.settings(EMAIL_HOST='smtp.resend.com'), patch.dict('os.environ', {'EMAIL_DAILY_LIMIT': '0', 'EMAIL_MONTHLY_LIMIT': '50000'}):
             data = self._report()
         self.assertEqual((data['daily_limit'], data['monthly_limit']), (None, 50000))
+
+
+class MatchListDashboardModeTests(TestCase):
+    """?dashboard=true (every match, private ones included) is for admins and managers only."""
+
+    def setUp(self):
+        self.admin = User.objects.create_user('root', 'root@example.com', 'pw', is_staff=True)
+        self.manager = User.objects.create_user('boss', 'boss@example.com', 'pw')
+        self.manager.profile.role = 'manager'
+        self.manager.profile.save()
+        self.player = User.objects.create_user('nosy', 'nosy@example.com', 'pw')
+        organizer = User.objects.create_user('host', 'host@example.com', 'pw')
+        club = dict(address='1 rue du Padel', city='Alger', postal_code='16000', latitude=36.75,
+                    longitude=3.05, phone='0000000000', email='club@example.com')
+        managed = Club.objects.create(name='Managed', manager=self.manager, **club)
+        other = Club.objects.create(name='Other', **club)
+        when = timezone.now() + timedelta(days=2)
+        Match.objects.create(title='Public', club=other, organizer=organizer, date_time=when)
+        Match.objects.create(title='Private', club=other, organizer=organizer, date_time=when, is_public=False)
+        Match.objects.create(title='Managed private', club=managed, organizer=organizer, date_time=when, is_public=False)
+        self.client = APIClient()
+
+    def _titles(self, user=None):
+        self.client.force_authenticate(user)
+        data = self.client.get('/api/matches/?dashboard=true').data
+        items = data['results'] if isinstance(data, dict) else data
+        return sorted(m['title'] for m in items)
+
+    def test_anonymous_and_players_only_get_the_public_feed(self):
+        self.assertEqual(self._titles(None), ['Public'])
+        self.assertEqual(self._titles(self.player), ['Public'])
+
+    def test_managers_see_their_clubs_and_admins_see_everything(self):
+        self.assertEqual(self._titles(self.manager), ['Managed private'])
+        self.assertEqual(self._titles(self.admin), ['Managed private', 'Private', 'Public'])
