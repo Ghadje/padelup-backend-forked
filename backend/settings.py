@@ -34,12 +34,22 @@ if SENTRY_DSN:
     try:
         import sentry_sdk
         from sentry_sdk.integrations.django import DjangoIntegration
+        from sentry_sdk.scrubber import DEFAULT_DENYLIST, EventScrubber
 
+        # sentry-sdk stays below 3 (requirements.txt): 3.x rejects send_default_pii,
+        # which would stop Sentry from starting.
         sentry_sdk.init(
             dsn=SENTRY_DSN,
             integrations=[DjangoIntegration()],
             traces_sample_rate=0.2,
             send_default_pii=False,
+            # Error reports include local variables: filter secrets by name, also
+            # inside dicts (e.g. the backup bucket's keys in app/backups.py).
+            event_scrubber=EventScrubber(recursive=True, denylist=DEFAULT_DENYLIST + [
+                'secret_key', 'access_key', 'secret_access_key', 'access_key_id',
+                'aws_secret_access_key', 'aws_access_key_id',
+                'application_key', 'application_secret', 'consumer_key', 'email_host_password',
+            ]),
             environment='production' if os.environ.get('DEBUG', 'True').lower() != 'true' else 'development',
         )
     except Exception as e:

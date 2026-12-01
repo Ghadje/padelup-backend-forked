@@ -853,6 +853,10 @@ class BackupTests(TestCase):
             config, missing = backups._config()
         self.assertEqual(missing, [])
         self.assertEqual(config['endpoint'], 'https://t3.storageapi.dev')
+        # Error reports show local variables by their repr: the keys never appear.
+        self.assertNotIn("'s'", repr(config))
+        self.assertNotIn("'i'", repr(config))
+        self.assertIn('t3.storageapi.dev', repr(config))
         with patch.dict('os.environ', {'BACKUP_ADDRESSING_STYLE': '', 'AWS_USE_PATH_STYLE_ENDPOINT': 'true'}):
             self.assertEqual(backups._addressing_style(), 'path')
         with patch.dict('os.environ', {'BACKUP_ADDRESSING_STYLE': '', 'AWS_USE_PATH_STYLE_ENDPOINT': ''}):

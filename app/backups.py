@@ -73,6 +73,23 @@ def keep_count():
         return DEFAULT_KEEP
 
 
+class _BucketConfig:
+    """The bucket settings, read like a dict. Deliberately not a dict: error
+    reports (Sentry includes local variables) show its repr, which hides the keys."""
+
+    _SECRETS = ('access_key', 'secret_key')
+
+    def __init__(self, values):
+        self._values = values
+
+    def __getitem__(self, setting):
+        return self._values[setting]
+
+    def __repr__(self):
+        shown = {k: ('[hidden]' if k in self._SECRETS and v else v) for k, v in self._values.items()}
+        return f'<bucket config {shown}>'
+
+
 def _config():
     """(settings, missing variable names). Missing names use Railway's spelling."""
     found = {
@@ -82,7 +99,7 @@ def _config():
     found['region'] = found['region'] or 'auto'
     if found['endpoint'] and '://' not in found['endpoint']:
         found['endpoint'] = f"https://{found['endpoint']}"
-    return found, [_VARIABLES[s][1] for s in _REQUIRED if not found[s]]
+    return _BucketConfig(found), [_VARIABLES[s][1] for s in _REQUIRED if not found[s]]
 
 
 def _addressing_style():
