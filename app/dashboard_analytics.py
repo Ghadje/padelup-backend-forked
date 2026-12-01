@@ -436,9 +436,28 @@ def compute_system_health(refresh=False):
 ACTIVITY_DAYS = 30  # daily charts cover the last 30 days
 ACTIVITY_CACHE_SECONDS = 2 * 60
 STAFF_IDLE_DAYS = 90  # admin accounts unused this long should be disabled
-# Resend's free plan: 100 e-mails a day, 3,000 a month. 0 hides a limit.
-EMAIL_DAILY_LIMIT = int(os.environ.get('EMAIL_DAILY_LIMIT', 100))
-EMAIL_MONTHLY_LIMIT = int(os.environ.get('EMAIL_MONTHLY_LIMIT', 3000))
+EMAIL_PROVIDERS = [  # substring of EMAIL_HOST -> name shown on the dashboard
+    ('resend', 'Resend'), ('ovh', 'OVHcloud'), ('gmail', 'Gmail'), ('google', 'Gmail'),
+    ('brevo', 'Brevo'), ('sendinblue', 'Brevo'), ('sendgrid', 'SendGrid'), ('mailgun', 'Mailgun'),
+]
+# Default quotas when EMAIL_DAILY_LIMIT / EMAIL_MONTHLY_LIMIT aren't set.
+# Only Resend's free plan has fixed ones (100 a day, 3,000 a month); OVHcloud
+# caps per hour instead, which these charts can't show.
+EMAIL_DEFAULT_LIMITS = {'Resend': (100, 3000)}
+
+
+def _email_provider():
+    host = (settings.EMAIL_HOST or '').lower()
+    return next((name for needle, name in EMAIL_PROVIDERS if needle in host), host or None)
+
+
+def _email_limit(variable, default):
+    """EMAIL_DAILY_LIMIT / EMAIL_MONTHLY_LIMIT, else the provider's default; 0 or unset hides it."""
+    try:
+        value = int(os.environ.get(variable, '').strip() or default or 0)
+    except ValueError:
+        value = default or 0
+    return value or None
 
 
 def _version_key(version):
@@ -573,6 +592,8 @@ def _security(now, days):
 
 
 def _emails(now, days):
+    provider = _email_provider()
+    default_daily, default_monthly = EMAIL_DEFAULT_LIMITS.get(provider, (None, None))
     logs = EmailLog.objects.all()
     outcome = {'sent': Count('id', filter=Q(success=True)), 'failed': Count('id', filter=Q(success=False))}
     since = logs.filter(created_at__gte=_local_midnight(days[0]))
@@ -582,8 +603,9 @@ def _emails(now, days):
         # Rolling windows, like the provider's quotas.
         'last_24h': logs.filter(created_at__gte=now - timedelta(hours=24)).aggregate(**outcome),
         'last_30_days': logs.filter(created_at__gte=now - timedelta(days=30)).aggregate(**outcome),
-        'daily_limit': EMAIL_DAILY_LIMIT or None,
-        'monthly_limit': EMAIL_MONTHLY_LIMIT or None,
+        'provider': provider,
+        'daily_limit': _email_limit('EMAIL_DAILY_LIMIT', default_daily),
+        'monthly_limit': _email_limit('EMAIL_MONTHLY_LIMIT', default_monthly),
         'per_day': _per_day(per_day, days, lambda r: 'sent' if r['success'] else 'failed'),
         'by_kind': list(since.values('kind').annotate(**outcome).order_by('-sent', 'kind')),
         'recent_failures': [

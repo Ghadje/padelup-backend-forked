@@ -605,7 +605,6 @@ class ActivityLogTests(TestCase):
         self.assertEqual(data['security']['top_ips'][0]['ip'], '198.51.100.7')
         self.assertEqual([s['username'] for s in data['security']['staff']], ['chief'])
         self.assertEqual(data['emails']['last_24h'], {'sent': 1, 'failed': 0})
-        self.assertEqual(data['emails']['daily_limit'], 100)
 
     def test_logs_are_cleaned_up_after_5_months(self):
         from app.models import DailyActiveUser, EmailLog, FailedLogin
@@ -623,3 +622,27 @@ class ActivityLogTests(TestCase):
 
         self.assertEqual((results['failed_logins'], results['email_log'], results['daily_active_users']), (1, 1, 1))
         self.assertEqual(DailyActiveUser.objects.count(), 1)
+
+
+class EmailQuotaTests(TestCase):
+    """The quota follows the email provider in EMAIL_HOST unless set by hand."""
+
+    def _report(self):
+        from app.dashboard_analytics import _emails
+        today = timezone.localdate()
+        return _emails(timezone.now(), [today])
+
+    def test_resend_free_plan_limits_by_default(self):
+        with self.settings(EMAIL_HOST='smtp.resend.com'), patch.dict('os.environ', {'EMAIL_DAILY_LIMIT': '', 'EMAIL_MONTHLY_LIMIT': ''}):
+            data = self._report()
+        self.assertEqual((data['provider'], data['daily_limit'], data['monthly_limit']), ('Resend', 100, 3000))
+
+    def test_ovh_has_no_daily_or_monthly_quota(self):
+        with self.settings(EMAIL_HOST='ssl0.ovh.net'), patch.dict('os.environ', {'EMAIL_DAILY_LIMIT': '', 'EMAIL_MONTHLY_LIMIT': ''}):
+            data = self._report()
+        self.assertEqual((data['provider'], data['daily_limit'], data['monthly_limit']), ('OVHcloud', None, None))
+
+    def test_variables_override_and_zero_hides(self):
+        with self.settings(EMAIL_HOST='smtp.resend.com'), patch.dict('os.environ', {'EMAIL_DAILY_LIMIT': '0', 'EMAIL_MONTHLY_LIMIT': '50000'}):
+            data = self._report()
+        self.assertEqual((data['daily_limit'], data['monthly_limit']), (None, 50000))
