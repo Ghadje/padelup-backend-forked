@@ -1,7 +1,7 @@
 from django.urls import path
 from django.conf import settings
 from django.conf.urls.static import static
-from .dashboard_analytics import DashboardAnalyticsView, DashboardSystemView
+from .dashboard_analytics import DashboardAnalyticsView, DashboardMonitoringView, DashboardSystemView
 from .views import (
     # Authentication
     RegisterView,
@@ -143,6 +143,7 @@ urlpatterns = [
     path('admin/bulk-delete/', AdminBulkDeleteView.as_view(), name='admin_bulk_delete'),
     path('admin/dashboard/analytics/', DashboardAnalyticsView.as_view(), name='admin_dashboard_analytics'),
     path('admin/dashboard/system/', DashboardSystemView.as_view(), name='admin_dashboard_system'),
+    path('admin/dashboard/monitoring/', DashboardMonitoringView.as_view(), name='admin_dashboard_monitoring'),
     path('matches/<int:match_id>/finish/', MatchFinishView.as_view(), name='match_finish'),
 
     # ============================================================================

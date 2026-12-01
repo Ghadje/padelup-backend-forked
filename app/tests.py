@@ -306,3 +306,188 @@ class DashboardAnalyticsTests(TestCase):
         self.assertEqual([c['name'] for c in data['matches']['top_clubs']], ['Mine'])
         self.assertIsNone(data['users'])
         self.assertIsNone(data['platforms'])
+
+
+class _FakeResponse:
+    def __init__(self, payload=None, status=200, headers=None, text=None):
+        self._payload, self.status_code, self.headers = payload, status, headers or {}
+        self.text = text if text is not None else ''
+
+    def json(self):
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            import requests
+            raise requests.HTTPError(f'{self.status_code}')
+
+
+class MonitoringTests(TestCase):
+    """Phase 2 providers: parsing, signing and the "not configured" state."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.admin = User.objects.create_user('ops', 'ops@example.com', 'pw', is_staff=True)
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def test_unconfigured_providers_say_what_is_missing(self):
+        keys = ['RAILWAY_API_TOKEN', 'OVH_APPLICATION_KEY', 'UPTIMEROBOT_API_KEY', 'SENTRY_AUTH_TOKEN']
+        with patch.dict('os.environ', {k: '' for k in keys}):
+            data = self.client.get('/api/admin/dashboard/monitoring/?refresh=1').data
+        for provider in ('railway', 'ovh', 'uptime', 'sentry'):
+            self.assertFalse(data[provider]['configured'], provider)
+            self.assertTrue(data[provider]['missing'], provider)
+
+    def test_players_cannot_read_monitoring(self):
+        player = User.objects.create_user('nosy', 'nosy@example.com', 'pw')
+        self.client.force_authenticate(player)
+        self.assertEqual(self.client.get('/api/admin/dashboard/monitoring/').status_code, 403)
+
+    def test_railway(self):
+        from app import monitoring
+        env = {'RAILWAY_API_TOKEN': 't', 'RAILWAY_PROJECT_ID': 'p', 'RAILWAY_ENVIRONMENT_ID': 'e', 'RAILWAY_SERVICE_ID': 'web'}
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            self.assertEqual(headers['Authorization'], 'Bearer t')
+            query = json['query']
+            if 'Overview' in query:
+                return _FakeResponse({'data': {
+                    'project': {'name': 'padelup'},
+                    'environment': {'name': 'production', 'serviceInstances': {'edges': [
+                        {'node': {'serviceId': 'db', 'serviceName': 'Postgres',
+                                  'latestDeployment': {'status': 'SUCCESS', 'createdAt': '2026-11-01T10:00:00Z'}}},
+                        {'node': {'serviceId': 'web', 'serviceName': 'backend',
+                                  'latestDeployment': {'status': 'SUCCESS', 'createdAt': '2026-11-30T10:00:00Z'}}},
+                    ]}, 'volumeInstances': {'edges': [
+                        {'node': {'serviceId': 'db', 'mountPath': '/var/lib/postgresql/data', 'currentSizeMB': 250.5,
+                                  'sizeMB': 5000, 'state': 'READY', 'volume': {'name': 'pg-data'}}},
+                    ]}},
+                }})
+            if 'Metrics' in query:
+                return _FakeResponse({'data': {'metrics': [
+                    {'measurement': 'MEMORY_USAGE_GB', 'tags': {'serviceId': 'web'},
+                     'values': [{'ts': 1764496800, 'value': 0.4}, {'ts': 1764498600, 'value': 0.5}]},
+                    {'measurement': 'MEMORY_LIMIT_GB', 'tags': {'serviceId': 'web'}, 'values': [{'ts': 1764498600, 'value': 8}]},
+                    {'measurement': 'CPU_USAGE', 'tags': {'serviceId': 'web'}, 'values': [{'ts': 1764498600, 'value': 0.05}]},
+                ]}})
+            return _FakeResponse({'data': {'project': {'workspace': {'name': 'ws', 'customer': {
+                'currentUsage': 3.0, 'billingPeriod': {'start': '2026-11-01T00:00:00Z', 'end': '2026-12-01T00:00:00Z'},
+                'usageLimit': {'softLimit': 10, 'hardLimit': 20, 'isOverLimit': False},
+            }}}}})
+
+        with patch.dict('os.environ', env), patch('app.monitoring.requests.post', side_effect=fake_post):
+            data = monitoring.railway_status()
+
+        self.assertIsNone(data['error'])
+        backend = data['services'][0]
+        self.assertTrue(backend['is_backend'])
+        self.assertEqual(backend['name'], 'backend')
+        self.assertEqual(backend['memory_gb']['current'], 0.5)
+        self.assertEqual(backend['memory_gb']['limit'], 8)
+        self.assertEqual(len(backend['memory_gb']['series']), 2)
+        self.assertEqual(data['volumes'][0]['service'], 'Postgres')
+        self.assertEqual(data['billing']['current_usd'], 3.0)
+        self.assertGreaterEqual(data['billing']['projected_usd'], 3.0)
+
+    def test_railway_project_token_uses_its_header_and_skips_billing(self):
+        from app import monitoring
+        env = {'RAILWAY_PROJECT_TOKEN': 'pt', 'RAILWAY_API_TOKEN': '', 'RAILWAY_PROJECT_ID': 'p', 'RAILWAY_ENVIRONMENT_ID': 'e'}
+        seen = []
+
+        def fake_post(url, json=None, headers=None, timeout=None):
+            seen.append(headers)
+            if 'Billing' in json['query']:
+                raise AssertionError('billing must not be queried with a project token')
+            if 'Overview' in json['query']:
+                return _FakeResponse({'data': {'project': {'name': 'padelup'}, 'environment': {
+                    'name': 'production', 'serviceInstances': {'edges': []}, 'volumeInstances': {'edges': []}}}})
+            return _FakeResponse({'data': {'metrics': []}})
+
+        with patch.dict('os.environ', env), patch('app.monitoring.requests.post', side_effect=fake_post):
+            data = monitoring.railway_status()
+
+        self.assertTrue(all(h.get('Project-Access-Token') == 'pt' and 'Authorization' not in h for h in seen))
+        self.assertIsNone(data['billing'])
+        self.assertIn('project token', data['billing_error'])
+
+    def test_ovh_signs_requests_and_reads_renewal(self):
+        import hashlib
+        from app import monitoring
+        env = {'OVH_APPLICATION_KEY': 'ak', 'OVH_APPLICATION_SECRET': 'as', 'OVH_CONSUMER_KEY': 'ck', 'OVH_ENDPOINT': 'ovh-eu'}
+        base = 'https://eu.api.ovh.com/1.0'
+
+        def fake_get(url, timeout=None, headers=None):
+            if url.endswith('/auth/time'):
+                return _FakeResponse(text='1764500000')
+            expected = '$1$' + hashlib.sha1(f'as+ck+GET+{url}++1764500000'.encode()).hexdigest()
+            self.assertEqual(headers['X-Ovh-Signature'], expected)
+            self.assertEqual(headers['X-Ovh-Application'], 'ak')
+            if url == f'{base}/domain/padel-up.io/serviceInfos':
+                return _FakeResponse({'expiration': '2027-10-17', 'status': 'ok',
+                                      'renew': {'automatic': True, 'deleteAtExpiration': False}})
+            if url == f'{base}/domain/padel-up.io':
+                return _FakeResponse({'transferLockStatus': 'locked'})
+            return _FakeResponse({'message': 'This service does not exist'}, status=404)
+
+        with patch.dict('os.environ', env), patch('app.monitoring.requests.get', side_effect=fake_get):
+            data = monitoring.ovh_domain('padel-up.io')
+
+        self.assertTrue(data['auto_renew'])
+        self.assertEqual(data['transfer_lock'], 'locked')
+        self.assertEqual(data['expires_on'], '2027-10-17')
+        self.assertIsNone(data['dnssec'])  # zone not at OVH: ignored, not an error
+
+    def test_uptimerobot(self):
+        from app import monitoring
+        payload = {'stat': 'ok', 'monitors': [{
+            'id': 1, 'friendly_name': 'API', 'url': 'https://api.padel-up.io/api/app-version/', 'status': 2,
+            'custom_uptime_ratio': '100.000-99.950-99.990', 'average_response_time': '231.5',
+            'response_times': [{'datetime': 1764500000, 'value': 250}, {'datetime': 1764499700, 'value': 210}],
+            'logs': [{'type': 2, 'datetime': 1764400000}, {'type': 1, 'datetime': 1764300000, 'duration': 180}],
+        }]}
+        with patch.dict('os.environ', {'UPTIMEROBOT_API_KEY': 'ur-key'}), \
+                patch('app.monitoring.requests.post', return_value=_FakeResponse(payload)):
+            data = monitoring.uptime_monitors()
+
+        monitor = data['monitors'][0]
+        self.assertEqual(monitor['status'], 'up')
+        self.assertEqual(monitor['uptime'], {'24h': 100.0, '7d': 99.95, '30d': 99.99})
+        self.assertEqual([p['value'] for p in monitor['response_times']], [210, 250])  # oldest first
+        self.assertEqual(monitor['last_down']['duration_s'], 180)
+
+    def test_sentry_reads_org_and_project_from_the_dsn(self):
+        from app import monitoring
+        env = {'SENTRY_AUTH_TOKEN': 'st', 'SENTRY_DSN': 'https://key@o123.ingest.de.sentry.io/456',
+               'SENTRY_ORG': '', 'SENTRY_PROJECT_ID': '', 'SENTRY_API_URL': ''}
+        calls = []
+
+        def fake_get(url, params=None, timeout=None, headers=None):
+            calls.append((url, params))
+            if url.endswith('/stats_v2/'):
+                return _FakeResponse({'intervals': ['2026-11-29T00:00:00Z', '2026-11-30T00:00:00Z'],
+                                      'groups': [{'series': {'sum(quantity)': [4, 7]}}]})
+            if 'firstSeen' in params['query']:
+                return _FakeResponse([], headers={'X-Hits': '2'})
+            return _FakeResponse([{'id': '9', 'shortId': 'BACKEND-9', 'title': 'KeyError', 'count': '12',
+                                   'userCount': 3, 'level': 'error', 'permalink': 'https://sentry.io/x'}],
+                                 headers={'X-Hits': '5'})
+
+        with patch.dict('os.environ', env), patch('app.monitoring.requests.get', side_effect=fake_get):
+            data = monitoring.sentry_errors()
+
+        self.assertTrue(calls[0][0].startswith('https://de.sentry.io/api/0/organizations/123/'))
+        self.assertEqual(calls[0][1]['project'], '456')
+        self.assertEqual(data['unresolved'], 5)
+        self.assertEqual(data['new_24h'], 2)
+        self.assertEqual(data['errors_per_day'], [{'day': '2026-11-29', 'count': 4}, {'day': '2026-11-30', 'count': 7}])
+        self.assertEqual(data['top_issues'][0]['count'], 12)
+
+    def test_a_failing_provider_returns_an_error_instead_of_crashing(self):
+        import requests
+        with patch.dict('os.environ', {'UPTIMEROBOT_API_KEY': 'ur-key'}), \
+                patch('app.monitoring.requests.post', side_effect=requests.ConnectionError('down')):
+            response = self.client.get('/api/admin/dashboard/monitoring/?refresh=1')
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.data['uptime']['error'])

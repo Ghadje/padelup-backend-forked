@@ -452,3 +452,16 @@ class DashboardSystemView(APIView):
         if dashboard_role(request.user) != 'admin':
             return Response({'error': 'Accès réservé aux administrateurs.'}, status=status.HTTP_403_FORBIDDEN)
         return Response(compute_system_health(refresh=request.query_params.get('refresh') == '1'))
+
+
+class DashboardMonitoringView(APIView):
+    """Railway, OVH, UptimeRobot and Sentry, each only when its keys are set (see monitoring.py)."""
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .monitoring import monitoring_overview
+
+        if dashboard_role(request.user) != 'admin':
+            return Response({'error': 'Accès réservé aux administrateurs.'}, status=status.HTTP_403_FORBIDDEN)
+        return Response(monitoring_overview(MONITORED_DOMAIN, refresh=request.query_params.get('refresh') == '1'))
