@@ -105,7 +105,8 @@ MIDDLEWARE = [
     'django.contrib.auth.middleware.AuthenticationMiddleware',
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
-    # Runs the daily data cleanup (old logs, codes, notifications), see app/retention.py.
+    # Starts the periodic tasks: data cleanup, database backups and alert checks
+    # (app/retention.py, app/backups.py, app/alerts.py).
     'app.retention.MaintenanceMiddleware',
     # Last seen, daily active users and app versions, see app/activity.py.
     'app.activity.ActivityMiddleware',
@@ -203,8 +204,9 @@ DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 MEDIA_ROOT = os.path.join(BASE_DIR, 'media')
 MEDIA_URL = '/media/'
 
-# Daily automatic cleanup of old logs and short-lived records (app/retention.py).
-# Off while running tests; set DATA_CLEANUP_AUTO=false to pause it in production.
+# Periodic tasks: daily cleanup of old logs, daily database backup, alert checks
+# every 10 minutes (app/retention.py). Off while running tests; set
+# DATA_CLEANUP_AUTO=false to pause them all in production.
 DATA_CLEANUP_AUTO = (
     os.environ.get('DATA_CLEANUP_AUTO', 'true').lower() == 'true'
     and 'test' not in sys.argv[1:2]

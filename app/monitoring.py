@@ -412,13 +412,24 @@ def sentry_errors():
 
 # --- All together ---------------------------------------------------------------------------
 
-def monitoring_overview(domain, refresh=False):
-    jobs = {
+def _jobs(domain):
+    """name -> (cache key, seconds to cache, function) for each provider."""
+    return {
         'railway': ('dashboard:monitoring:railway', 5 * 60, railway_status),
         'ovh': ('dashboard:monitoring:ovh', 6 * 3600, lambda: ovh_domain(domain)),
         'uptime': ('dashboard:monitoring:uptime', 5 * 60, uptime_monitors),
         'sentry': ('dashboard:monitoring:sentry', 5 * 60, sentry_errors),
     }
+
+
+def provider_status(name, domain, refresh=False):
+    """One provider's data, from the same cache as the dashboard (used by alerts.py)."""
+    key, ttl, fn = _jobs(domain)[name]
+    return _cached(key, ttl, fn, refresh)
+
+
+def monitoring_overview(domain, refresh=False):
+    jobs = _jobs(domain)
     with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
         futures = {name: pool.submit(_cached, key, ttl, fn, refresh) for name, (key, ttl, fn) in jobs.items()}
         results = {name: future.result() for name, future in futures.items()}

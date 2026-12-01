@@ -727,3 +727,302 @@ class BookingListTests(TestCase):
         statuses = {b['id']: b['status'] for b in data}
         self.assertEqual(statuses[past.id], 'completed')
         self.assertEqual(statuses[future.id], 'confirmed')
+
+
+class _FakeBucket:
+    """Just enough of an S3 client for the backup code."""
+
+    def __init__(self, keys=(), fail_upload=False):
+        from datetime import datetime, timezone as tz
+        self.objects = {k: b'old' for k in keys}
+        self.fail_upload = fail_upload
+        self._now = datetime(2026, 12, 1, tzinfo=tz.utc)
+
+    def upload_file(self, path, bucket, key, ExtraArgs=None):
+        if self.fail_upload:
+            raise ConnectionError('bucket unreachable')
+        with open(path, 'rb') as fh:
+            self.objects[key] = fh.read()
+
+    def head_object(self, Bucket, Key):
+        return {'ContentLength': len(self.objects[Key])}
+
+    def get_paginator(self, name):
+        bucket = self
+
+        class _Pages:
+            def paginate(self, Bucket, Prefix):
+                yield {'Contents': [
+                    {'Key': k, 'Size': len(v), 'LastModified': bucket._now}
+                    for k, v in bucket.objects.items() if k.startswith(Prefix)
+                ]}
+        return _Pages()
+
+    def delete_object(self, Bucket, Key):
+        del self.objects[Key]
+
+    def generate_presigned_url(self, operation, Params, ExpiresIn):
+        return f'https://signed.example/{Params["Key"]}?expires={ExpiresIn}'
+
+
+BUCKET_ENV = {'BUCKET': 'padelup-backups-x1', 'ACCESS_KEY_ID': 'id', 'SECRET_ACCESS_KEY': 'secret',
+              'ENDPOINT': 'https://t3.storageapi.dev', 'REGION': 'auto', 'BACKUP_KEEP': ''}
+
+
+class BackupTests(TestCase):
+    """Daily backup to a bucket: checked before upload, old ones deleted only after success."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.user = User.objects.create_user('keeper', 'keeper@example.com', 'pw')
+
+    def _old_keys(self, n):
+        return [f'backups/padelup-2026-11-{day:02d}-0300.json.gz' for day in range(1, n + 1)]
+
+    def test_backup_is_checked_uploaded_and_keeps_the_7_newest(self):
+        from app import backups
+        from app.models import MaintenanceRun
+
+        bucket = _FakeBucket(self._old_keys(8))
+        with patch.dict('os.environ', BUCKET_ENV), patch('app.backups._client', return_value=bucket):
+            backups.claim(backups.BACKUP_TASK, since=backups.day_start())
+            result = backups.run_backup()
+
+        self.assertIsNotNone(result)
+        self.assertIn(result['key'], bucket.objects)
+        self.assertEqual(len(bucket.objects), 7)
+        self.assertEqual(sorted(result['deleted']), self._old_keys(2))  # the two oldest
+        self.assertGreaterEqual(result['rows_by_model']['auth.user'], 1)
+        run = MaintenanceRun.objects.get(name=backups.BACKUP_TASK)
+        self.assertEqual(run.error, '')
+        self.assertIsNotNone(run.finished_at)
+
+    def test_failed_upload_deletes_nothing(self):
+        from app import backups
+        from app.models import MaintenanceRun
+
+        bucket = _FakeBucket(self._old_keys(8), fail_upload=True)
+        with patch.dict('os.environ', BUCKET_ENV), patch('app.backups._client', return_value=bucket):
+            backups.claim(backups.BACKUP_TASK, since=backups.day_start())
+            self.assertIsNone(backups.run_backup())
+
+        self.assertEqual(len(bucket.objects), 8)
+        run = MaintenanceRun.objects.get(name=backups.BACKUP_TASK)
+        self.assertIn('bucket unreachable', run.error)
+        self.assertIsNone(run.finished_at)
+
+    def test_a_backup_restores_with_the_same_ids_and_sends_nothing(self):
+        import os
+        import tempfile
+        from django.core import mail
+        from django.core.management import call_command
+        from app import backups
+        from app.models import Notification, PlayerStats, Profile
+
+        self.user.profile.full_name = 'Kept Name'
+        self.user.profile.save()
+        club = Club.objects.create(name='Saved club', address='1 rue', city='Alger', postal_code='16000',
+                                   latitude=36.75, longitude=3.05, phone='0000000000', email='c@example.com')
+        match = Match.objects.create(title='Saved match', club=club, organizer=self.user,
+                                     date_time=timezone.now() + timedelta(days=1))
+        user_id, match_id = self.user.id, match.id
+
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, 'padelup-test.json.gz')
+            backups._dump(path)
+            backups._verify(path)
+            User.objects.filter(pk=user_id).delete()  # takes the profile and the match with it
+            self.assertFalse(Match.objects.filter(pk=match_id).exists())
+            notifications_before = Notification.objects.count()
+            call_command('loaddata', path, verbosity=0)
+
+        restored = User.objects.get(pk=user_id)
+        self.assertEqual(restored.profile.full_name, 'Kept Name')
+        self.assertEqual(Profile.objects.filter(user=restored).count(), 1)
+        self.assertEqual(PlayerStats.objects.filter(user=restored).count(), 1)
+        self.assertEqual(Match.objects.get(pk=match_id).organizer_id, user_id)
+        self.assertEqual(len(mail.outbox), 0)
+        self.assertEqual(Notification.objects.count(), notifications_before)
+
+    def test_variable_names_of_railway_presets_are_recognised(self):
+        from app import backups
+
+        bun = {'S3_BUCKET': 'b', 'S3_ACCESS_KEY_ID': 'i', 'S3_SECRET_ACCESS_KEY': 's', 'S3_ENDPOINT': 't3.storageapi.dev'}
+        with patch.dict('os.environ', {**{k: '' for k in BUCKET_ENV}, **bun}):
+            config, missing = backups._config()
+        self.assertEqual(missing, [])
+        self.assertEqual(config['endpoint'], 'https://t3.storageapi.dev')
+        with patch.dict('os.environ', {'BACKUP_ADDRESSING_STYLE': '', 'AWS_USE_PATH_STYLE_ENDPOINT': 'true'}):
+            self.assertEqual(backups._addressing_style(), 'path')
+        with patch.dict('os.environ', {'BACKUP_ADDRESSING_STYLE': '', 'AWS_USE_PATH_STYLE_ENDPOINT': ''}):
+            self.assertEqual(backups._addressing_style(), 'virtual')
+
+    def test_not_configured(self):
+        from app import backups
+
+        with patch.dict('os.environ', {k: '' for k in BUCKET_ENV}):
+            status = backups.backup_status()
+            self.assertFalse(backups.start_if_due())
+        self.assertFalse(status['configured'])
+        self.assertEqual(status['missing'], ['BUCKET', 'ACCESS_KEY_ID', 'SECRET_ACCESS_KEY', 'ENDPOINT'])
+
+    def test_download_links_only_for_our_backups(self):
+        from app import backups
+
+        bucket = _FakeBucket()
+        with patch.dict('os.environ', BUCKET_ENV), patch('app.backups._client', return_value=bucket):
+            self.assertIn('padelup-2026', backups.download_url('backups/padelup-2026-12-01-0300.json.gz'))
+            self.assertIsNone(backups.download_url('other/secret.txt'))
+            self.assertIsNone(backups.download_url('backups/padelup-../../x'))
+
+    def test_one_backup_per_night_after_2am_with_hourly_retry(self):
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+        from app import backups
+        from app.models import MaintenanceRun
+
+        def at(day, hour, minute=0):
+            return datetime(2026, 12, day, hour, minute, tzinfo=ZoneInfo('Africa/Tunis'))
+
+        def due(when):
+            with patch('django.utils.timezone.now', return_value=when), patch('app.backups.run_in_background'):
+                return backups.start_if_due()
+
+        def next_after(when):
+            with patch('django.utils.timezone.now', return_value=when), \
+                    patch('app.backups._client', return_value=_FakeBucket()):
+                return backups.backup_status(refresh=True)['next_after']
+
+        run = MaintenanceRun.objects.filter(name=backups.BACKUP_TASK)
+        with patch.dict('os.environ', BUCKET_ENV):
+            self.assertTrue(due(at(1, 15)))  # the first one right after setup
+            run.update(finished_at=at(1, 15, 1))
+            self.assertFalse(due(at(1, 23)))
+            self.assertFalse(due(at(2, 1, 59)))
+            self.assertEqual(next_after(at(1, 23)), at(2, 2))
+            self.assertTrue(due(at(2, 2, 5)))  # first visit after 02:00
+            run.update(finished_at=at(2, 2, 6))
+            self.assertFalse(due(at(2, 14)))
+            self.assertEqual(next_after(at(2, 14)), at(3, 2))
+            # Nobody visits that night: it runs at the first visit in the morning.
+            self.assertFalse(due(at(3, 1)))
+            self.assertTrue(due(at(3, 9)))
+            # That attempt fails: retried an hour later, not before.
+            run.update(error='ConnectionError: bucket unreachable')
+            self.assertFalse(due(at(3, 9, 30)))
+            self.assertEqual(next_after(at(3, 9, 30)), at(3, 10))
+            self.assertTrue(due(at(3, 10, 1)))
+
+
+class AlertTests(TestCase):
+    """Alerts open, e-mail admins once, remind daily, resolve, and survive unreadable data."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.admin = User.objects.create_user('ops', 'ops@example.com', 'pw', is_staff=True)
+        User.objects.create_user('player', 'player@example.com', 'pw')
+        self.env = patch.dict('os.environ', {**{k: '' for k in BUCKET_ENV}, 'ALERT_EMAILS': ''})
+        self.env.start()
+        self.addCleanup(self.env.stop)
+
+    def _run(self, findings=None, error=None):
+        from app import alerts
+
+        def check():
+            if error:
+                raise error
+            return findings or []
+        with patch('app.alerts.CHECKS', [(check, ('demo',))]):
+            return alerts.run_alert_check()
+
+    def test_alert_lifecycle(self):
+        from django.core import mail
+        from app.alerts import Finding
+        from app.models import Alert
+
+        problem = [Finding('demo', 'warning', 'Demo problem', 'Details')]
+        self._run(problem)
+        self.assertEqual([m.to for m in mail.outbox], [['ops@example.com']])  # admins only
+        self.assertEqual(mail.outbox[0].subject, '[PadelUp] Demo problem')
+        alert = Alert.objects.get(key='demo')
+        self.assertIsNotNone(alert.notified_at)
+
+        self._run(problem)  # still there 10 minutes later: no new e-mail
+        self.assertEqual(len(mail.outbox), 1)
+
+        Alert.objects.filter(pk=alert.pk).update(notified_at=timezone.now() - timedelta(hours=25))
+        self._run(problem)  # daily reminder
+        self.assertEqual(len(mail.outbox), 2)
+        self.assertIn('Still open', mail.outbox[1].subject)
+
+        self._run([])  # fixed
+        self.assertEqual(len(mail.outbox), 3)
+        self.assertIn('Resolved', mail.outbox[2].subject)
+        self.assertIsNotNone(Alert.objects.get(pk=alert.pk).resolved_at)
+
+    def test_unreadable_data_keeps_the_alert_open(self):
+        from app.alerts import CheckUnavailable, Finding
+        from app.models import Alert
+
+        self._run([Finding('demo', 'critical', 'Demo', '')])
+        self._run(error=CheckUnavailable('provider down'))
+        self.assertIsNone(Alert.objects.get(key='demo').resolved_at)
+
+    def test_real_checks_find_problems(self):
+        from app import alerts
+        from app.models import EmailLog, FailedLogin
+
+        for _ in range(alerts.FAILED_LOGINS_HOUR):
+            FailedLogin.objects.create(method='password', reason='unknown_account', ip_address='203.0.113.5')
+        for _ in range(alerts.EMAIL_FAILURES_24H):
+            EmailLog.objects.create(kind='welcome', success=False, error='SMTPServerDisconnected')
+        external = {'domain': {'domain': 'padel-up.io', 'days_left': 12, 'expires_at': '2026-12-13'},
+                    'certificates': [{'host': 'www.padel-up.io', 'days_left': 60}]}
+        with patch('app.alerts._external', return_value=external):
+            findings, unavailable, skipped = alerts.run_checks()
+
+        keys = {f.key for f in findings}
+        self.assertTrue({'failed_logins', 'email_failures', 'domain', 'backup'} <= keys, keys)
+        self.assertNotIn('certificate:www.padel-up.io', keys)
+        self.assertEqual(skipped, [])
+        domain = next(f for f in findings if f.key == 'domain')
+        self.assertEqual(domain.severity, 'warning')
+
+    def test_overdue_backup_waits_for_the_backup_that_is_running(self):
+        from app import alerts, backups
+        from app.models import MaintenanceRun
+
+        now = timezone.now()
+        last = now - timedelta(hours=31)  # 02:00 yesterday, and nobody visited last night
+        MaintenanceRun.objects.create(name=backups.BACKUP_TASK, started_at=last, finished_at=last + timedelta(minutes=1))
+        with patch.dict('os.environ', BUCKET_ENV):
+            self.assertEqual([f.title for f in alerts.check_backups()], ['No database backup for 30 hours'])
+            # The first visit of the morning starts the backup and this check together.
+            MaintenanceRun.objects.filter(name=backups.BACKUP_TASK).update(started_at=now)
+            with self.assertRaises(alerts.CheckUnavailable):
+                alerts.check_backups()
+            # Still unfinished 20 minutes later: it died, so the alert goes out.
+            MaintenanceRun.objects.filter(name=backups.BACKUP_TASK).update(started_at=now - timedelta(minutes=20))
+            self.assertEqual(len(alerts.check_backups()), 1)
+
+    def test_recipients(self):
+        from app.alerts import recipients
+
+        self.assertEqual(recipients(), ['ops@example.com'])
+        with patch.dict('os.environ', {'ALERT_EMAILS': 'me@example.com, you@example.com'}):
+            self.assertEqual(recipients(), ['me@example.com', 'you@example.com'])
+
+    def test_endpoints_are_admin_only(self):
+        client = APIClient()
+        client.force_authenticate(User.objects.get(username='player'))
+        for url in ('/api/admin/dashboard/alerts/', '/api/admin/dashboard/backups/'):
+            self.assertEqual(client.get(url).status_code, 403)
+
+        client.force_authenticate(self.admin)
+        alerts_data = client.get('/api/admin/dashboard/alerts/').data
+        self.assertEqual(alerts_data['recipients'], ['ops@example.com'])
+        self.assertTrue(any(r['label'] == 'Backups' for r in alerts_data['rules']))
+        self.assertFalse(client.get('/api/admin/dashboard/backups/').data['configured'])
+        self.assertEqual(client.post('/api/admin/dashboard/backups/').status_code, 409)

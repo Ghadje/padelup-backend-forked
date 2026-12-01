@@ -680,3 +680,64 @@ class DashboardActivityView(APIView):
             return Response({'error': 'Accès réservé aux administrateurs.'}, status=status.HTTP_403_FORBIDDEN)
         return Response(_cached('dashboard:activity', ACTIVITY_CACHE_SECONDS, compute_activity_report,
                                 refresh=request.query_params.get('refresh') == '1'))
+
+
+def _admins_only(request):
+    if dashboard_role(request.user) != 'admin':
+        return Response({'error': 'Accès réservé aux administrateurs.'}, status=status.HTTP_403_FORBIDDEN)
+    return None
+
+
+class DashboardAlertsView(APIView):
+    """GET: open and recent alerts, recipients and rules. POST: run the checks now."""
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .alerts import alert_status
+        return _admins_only(request) or Response(alert_status())
+
+    def post(self, request):
+        from .alerts import alert_status, run_alert_check
+        denied = _admins_only(request)
+        if denied:
+            return denied
+        result = run_alert_check()
+        return Response({**alert_status(), 'check_result': result})
+
+
+class DashboardBackupsView(APIView):
+    """GET: backup status and the backups in the bucket. POST: start a backup now."""
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .backups import backup_status
+        return _admins_only(request) or Response(
+            backup_status(refresh=request.query_params.get('refresh') == '1'))
+
+    def post(self, request):
+        from .backups import start_now
+        denied = _admins_only(request)
+        if denied:
+            return denied
+        if start_now():
+            return Response({'started': True}, status=status.HTTP_202_ACCEPTED)
+        return Response({'started': False, 'error': 'Backups are not set up, or one started less than 5 minutes ago.'},
+                        status=status.HTTP_409_CONFLICT)
+
+
+class DashboardBackupDownloadView(APIView):
+    """GET ?key=backups/...: a link valid 5 minutes to download that backup."""
+    authentication_classes = [TokenAuthentication, SessionAuthentication]
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .backups import download_url
+        denied = _admins_only(request)
+        if denied:
+            return denied
+        url = download_url(request.query_params.get('key', ''))
+        if not url:
+            return Response({'error': 'Sauvegarde introuvable.'}, status=status.HTTP_404_NOT_FOUND)
+        return Response({'url': url})

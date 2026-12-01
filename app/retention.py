@@ -5,8 +5,9 @@ rule here, so the database never fills up with history. New log tables
 (failed logins, sent emails, ...) must add a rule, normally with
 LOG_RETENTION_DAYS.
 
-The cleanup runs by itself about once a day (see maybe_run_cleanup, called by
-MaintenanceMiddleware), and can be run by hand:
+The cleanup runs by itself about once a day (see maybe_run_periodic_tasks,
+called by MaintenanceMiddleware, which also starts backups and alert checks),
+and can be run by hand:
 
     python manage.py cleanup_old_data [--dry-run]
 """
@@ -64,6 +65,9 @@ RULES = [
                   'Sent e-mails log'),
     RetentionRule('daily_active_users', 'app.DailyActiveUser', 'day', LOG_RETENTION_DAYS,
                   'Daily active users'),
+    # Open alerts have no resolved_at, so they are never deleted.
+    RetentionRule('resolved_alerts', 'app.Alert', 'resolved_at', LOG_RETENTION_DAYS,
+                  'Resolved alerts'),
 ]
 
 
@@ -109,52 +113,79 @@ def run_cleanup(dry_run=False):
     return results
 
 
-# --- Automatic daily run ------------------------------------------------------
+# --- Periodic tasks: cleanup, backups, alert checks -------------------------------
+#
+# There is no scheduler process: MaintenanceMiddleware starts each task in the
+# background when it is due. Every process asks the database at most once per
+# task interval, and an atomic claim on MaintenanceRun makes sure only one
+# process/worker runs a task, even with several gunicorn workers.
 
-_next_check = 0.0  # time.monotonic() deadline, per process
+_next_check = {}  # task name -> time.monotonic() deadline, per process
 _check_lock = threading.Lock()
 
 
-def _claim_daily_run():
-    """Atomically mark the cleanup as started if it has not run for a day.
-    Only one process/worker wins, even with several gunicorn workers."""
+def claim(task, every=None, retry_after=None, since=None):
+    """Atomically mark `task` as started if it hasn't started for `every`
+    (or, with `since`, not since that moment, e.g. 02:00 today).
+
+    With retry_after, a run that didn't finish successfully (finished_at older
+    than started_at, or never set) is retried after that delay instead.
+    Returns True for the one caller that should run it."""
+    from django.db.models import F
     from .models import MaintenanceRun
 
     now = timezone.now()
-    MaintenanceRun.objects.get_or_create(name=CLEANUP_TASK)
-    claimed = (
-        MaintenanceRun.objects
-        .filter(name=CLEANUP_TASK)
-        .filter(Q(started_at__isnull=True) | Q(started_at__lt=now - CLEANUP_INTERVAL))
-        .update(started_at=now)
-    )
-    return claimed == 1
+    MaintenanceRun.objects.get_or_create(name=task)
+    due = Q(started_at__isnull=True) | Q(started_at__lt=since if since is not None else now - every)
+    if retry_after is not None:
+        unfinished = Q(finished_at__isnull=True) | Q(finished_at__lt=F('started_at'))
+        due |= unfinished & Q(started_at__lt=now - retry_after)
+    return MaintenanceRun.objects.filter(name=task).filter(due).update(started_at=now) == 1
 
 
-def maybe_run_cleanup():
-    """Start the cleanup in the background when it is due. Cheap enough to call
-    on every request: each process asks the database at most once an hour."""
-    global _next_check
-    if not getattr(settings, 'DATA_CLEANUP_AUTO', True) or time.monotonic() < _next_check:
-        return
+def _claim_daily_run():
+    return claim(CLEANUP_TASK, CLEANUP_INTERVAL)
+
+
+def _due_here(task, seconds):
+    """Per-process throttle: True at most once every `seconds` for a task."""
+    now = time.monotonic()
     with _check_lock:
-        if time.monotonic() < _next_check:
-            return
-        _next_check = time.monotonic() + 3600
+        if now < _next_check.get(task, 0):
+            return False
+        _next_check[task] = now + seconds
+        return True
 
-    try:
-        if _claim_daily_run():
-            run_in_background(run_cleanup)
-    except Exception:
-        logger.exception('Could not schedule the data cleanup')
+
+def maybe_run_periodic_tasks():
+    """Start whatever is due in the background. Cheap enough for every request."""
+    if not getattr(settings, 'DATA_CLEANUP_AUTO', True):
+        return
+    from . import alerts, backups  # they import this module
+
+    for task, check_every, start in (
+        (CLEANUP_TASK, 3600, lambda: _claim_daily_run() and run_in_background(run_cleanup)),
+        # Every 10 min, so the nightly backup starts soon after 02:00.
+        (backups.BACKUP_TASK, 600, backups.start_if_due),
+        (alerts.ALERTS_TASK, alerts.CHECK_INTERVAL.total_seconds(), alerts.start_if_due),
+    ):
+        if not _due_here(task, check_every):
+            continue
+        try:
+            start()
+        except Exception:
+            logger.exception('Could not schedule %s', task)
+
+
+maybe_run_cleanup = maybe_run_periodic_tasks  # former name
 
 
 class MaintenanceMiddleware:
-    """Triggers the daily data cleanup; adds no work to normal requests."""
+    """Starts the periodic tasks when due; adds no work to normal requests."""
 
     def __init__(self, get_response):
         self.get_response = get_response
 
     def __call__(self, request):
-        maybe_run_cleanup()
+        maybe_run_periodic_tasks()
         return self.get_response(request)

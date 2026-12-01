@@ -1330,6 +1330,24 @@ class FailedLogin(models.Model):
     ip_address = models.GenericIPAddressField(null=True, blank=True)
 
 
+class Alert(models.Model):
+    """A problem found by the periodic checks (alerts.py), e-mailed to admins.
+    At most one open alert per key; it is resolved when the check passes again."""
+    SEVERITIES = [('warning', 'Warning'), ('critical', 'Critical')]
+
+    key = models.CharField(max_length=80, db_index=True)  # e.g. "memory:web", "domain"
+    severity = models.CharField(max_length=10, choices=SEVERITIES)
+    title = models.CharField(max_length=200)
+    message = models.TextField(blank=True, default='')
+    started_at = models.DateTimeField(auto_now_add=True)
+    last_seen_at = models.DateTimeField()
+    notified_at = models.DateTimeField(null=True, blank=True)
+    resolved_at = models.DateTimeField(null=True, blank=True, db_index=True)
+
+    def __str__(self):
+        return f"{self.key} ({'resolved' if self.resolved_at else 'open'})"
+
+
 class EmailLog(models.Model):
     """One e-mail the backend tried to send."""
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
@@ -1343,17 +1361,18 @@ from django.dispatch import receiver
 @receiver(post_save, sender=User)
 def create_user_profile(sender, instance, created, **kwargs):
     """Create Profile when a new user is created"""
-    if created:
+    # Not while restoring a backup (loaddata, raw=True): the backup has the profile.
+    if created and not kwargs.get('raw'):
         Profile.objects.get_or_create(user=instance)
 
 @receiver(post_save, sender=User)
 def create_user_stats(sender, instance, created, **kwargs):
     """Create PlayerStats when a new user is created"""
-    if created:
+    if created and not kwargs.get('raw'):
         PlayerStats.objects.get_or_create(user=instance)
 
 @receiver(post_save, sender=User)
 def save_user_profile(sender, instance, created, **kwargs):
     """Save Profile when user is saved (skip on creation, handled by create_user_profile)"""
-    if not created and hasattr(instance, 'profile'):
+    if not created and not kwargs.get('raw') and hasattr(instance, 'profile'):
         instance.profile.save()
