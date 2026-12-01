@@ -681,3 +681,49 @@ class MatchListDashboardModeTests(TestCase):
     def test_managers_see_their_clubs_and_admins_see_everything(self):
         self.assertEqual(self._titles(self.manager), ['Managed private'])
         self.assertEqual(self._titles(self.admin), ['Managed private', 'Private', 'Public'])
+
+
+class BookingListTests(TestCase):
+    """GET /api/bookings/: query count doesn't grow with bookings, finished ones are completed."""
+
+    def setUp(self):
+        from app.models import Court
+        self.admin = User.objects.create_user('desk', 'desk@example.com', 'pw', is_staff=True)
+        self.club = Club.objects.create(name='Club', address='1 rue', city='Alger', postal_code='16000',
+                                        latitude=36.75, longitude=3.05, phone='0000000000', email='c@example.com')
+        self.court = Court.objects.create(club=self.club, name='Court 1')
+        self.client = APIClient()
+        self.client.force_authenticate(self.admin)
+
+    def _book(self, n, days_from_now):
+        from datetime import time
+        from app.models import Booking
+        player = User.objects.create_user(f'p{n}', f'p{n}@example.com', 'pw')
+        return Booking.objects.create(court=self.court, user=player, date=timezone.localdate() + timedelta(days=days_from_now),
+                                      start_time=time(8 + n), end_time=time(9 + n))
+
+    def _queries_for_list(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get('/api/bookings/')
+        self.assertEqual(response.status_code, 200)
+        return len(ctx.captured_queries), response.data
+
+    def test_query_count_does_not_grow_with_bookings(self):
+        self._book(1, 3)
+        few, _ = self._queries_for_list()
+        for n in range(2, 7):
+            self._book(n, 3)
+        many, data = self._queries_for_list()
+        self.assertEqual(len(data), 6)
+        self.assertEqual(few, many)
+        self.assertEqual(data[0]['club_name'], 'Club')
+
+    def test_past_confirmed_bookings_become_completed(self):
+        past = self._book(1, -2)
+        future = self._book(2, 2)
+        _, data = self._queries_for_list()
+        statuses = {b['id']: b['status'] for b in data}
+        self.assertEqual(statuses[past.id], 'completed')
+        self.assertEqual(statuses[future.id], 'confirmed')

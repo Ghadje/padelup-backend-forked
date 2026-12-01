@@ -1262,8 +1262,9 @@ class BookingListView(APIView):
         date_from = request.query_params.get('date_from', '')
         date_to = request.query_params.get('date_to', '')
 
-        # Filter bookings based on user role
-        bookings = Booking.objects.all()
+        # Filter bookings based on user role. The serializer reads the court,
+        # its club and the user of every booking: load them in the same query.
+        bookings = Booking.objects.select_related('court__club', 'user')
 
         if request.user.is_authenticated:
             if is_admin_user(request.user):
@@ -1284,9 +1285,12 @@ class BookingListView(APIView):
         else:
             return Response({'error': 'Veuillez vous connecter pour continuer.'}, status=status.HTTP_401_UNAUTHORIZED)
 
-        # Update booking statuses
-        for booking in bookings:
-            booking.update_status()
+        # Mark finished bookings as completed (same rule as Booking.update_status),
+        # in one UPDATE instead of loading and saving every booking.
+        now = timezone.localtime()
+        bookings.filter(status='confirmed').filter(
+            Q(date__lt=now.date()) | Q(date=now.date(), end_time__lt=now.time())
+        ).update(status='completed')
 
         if status_filter:
             bookings = bookings.filter(status=status_filter)
