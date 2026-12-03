@@ -1030,3 +1030,135 @@ class AlertTests(TestCase):
         self.assertTrue(any(r['label'] == 'Backups' for r in alerts_data['rules']))
         self.assertFalse(client.get('/api/admin/dashboard/backups/').data['configured'])
         self.assertEqual(client.post('/api/admin/dashboard/backups/').status_code, 409)
+
+
+# --- Clubs OpenStreetMap et météo de jeu ---------------------------------------------------------------------------
+
+from datetime import datetime, timezone as dt_timezone
+
+from rest_framework.authtoken.models import Token
+
+OSM_PITCH = {'type': 'way', 'id': 1055573160, 'center': {'lat': 42.507958, 'lon': 1.527211},
+             'tags': {'leisure': 'pitch', 'sport': 'padel', 'name': 'Padel Andorra', 'addr:city': 'Andorra la Vella',
+                      'covered': 'yes'}}
+
+
+class ClubFromOSMTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='osm', email='osm@example.com', password='pass12345')
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=self.user).key)
+
+    def post(self, **body):
+        return self.client.post('/api/clubs/from-osm/', body, format='json')
+
+    def test_login_required(self):
+        r = APIClient().post('/api/clubs/from-osm/', {'osm_id': 'way/1'}, format='json')
+        self.assertEqual(r.status_code, 401)  # l'app voit ainsi que la route existe (404 = serveur pas à jour)
+
+    def test_invalid_id(self):
+        self.assertEqual(self.post(osm_id='way/abc').status_code, 400)
+        self.assertEqual(self.post(osm_id='1055573160').status_code, 400)
+
+    @patch('app.opendata.run_query', return_value=[OSM_PITCH])
+    def test_create_then_reuse(self, run_query):
+        r = self.post(osm_id='way/1055573160', name='nom envoyé', latitude=0, longitude=0)
+        self.assertEqual(r.status_code, 201)
+        club = Club.objects.get(osm_id='way/1055573160')
+        self.assertEqual((club.name, club.city, club.source), ('Padel Andorra', 'Andorra la Vella', 'osm'))
+        self.assertEqual(float(club.latitude), 42.507958)  # position lue chez OSM, pas celle envoyée
+        self.assertEqual((float(club.price_min), float(club.price_max)), (0, 0))  # pas de prix inventé
+        self.assertEqual(r.json()['id'], club.id)
+        r = self.post(osm_id='way/1055573160')
+        self.assertEqual((r.status_code, r.json()['id']), (200, club.id))
+        self.assertEqual(run_query.call_count, 1)
+        self.assertEqual(Club.objects.filter(osm_id='way/1055573160').count(), 1)
+
+    @patch('app.opendata.run_query', return_value=[{**OSM_PITCH, 'tags': {'leisure': 'pitch', 'sport': 'tennis'}}])
+    def test_not_padel(self, _):
+        self.assertEqual(self.post(osm_id='way/1055573160').status_code, 404)
+        self.assertFalse(Club.objects.filter(osm_id='way/1055573160').exists())
+
+    @patch('app.opendata.run_query', side_effect=RuntimeError('Overpass indisponible'))
+    def test_osm_down_uses_app_data(self, _):
+        r = self.post(osm_id='node/42', name='Club du coin', latitude=48.85, longitude=2.35, city='Paris')
+        self.assertEqual(r.status_code, 201)
+        club = Club.objects.get(osm_id='node/42')
+        self.assertEqual((club.name, club.city, club.source), ('Club du coin', 'Paris', 'osm'))
+        self.assertEqual(self.post(osm_id='node/43').status_code, 502)
+        self.assertEqual(self.post(osm_id='node/44', latitude=95, longitude=2).status_code, 400)
+
+
+MET_SAMPLE = {'properties': {'timeseries': [
+    {'time': '2026-12-03T12:00:00Z', 'data': {
+        'instant': {'details': {'air_temperature': 9.4, 'wind_speed': 5.0}},
+        'next_1_hours': {'summary': {'symbol_code': 'lightrain'},
+                         'details': {'precipitation_amount': 0.3, 'probability_of_precipitation': 62.4}}}},
+    {'time': '2026-12-03T13:00:00Z', 'data': {
+        'instant': {'details': {'air_temperature': 10.1, 'wind_speed': 3.0}},
+        'next_1_hours': {'summary': {'symbol_code': 'cloudy'}, 'details': {'precipitation_amount': 0.6}}}},
+    {'time': '2026-12-03T14:00:00Z', 'data': {
+        'instant': {'details': {'air_temperature': 10.5, 'wind_speed': 2.0}},
+        'next_1_hours': {'summary': {'symbol_code': 'partlycloudy_day'}, 'details': {'precipitation_amount': 0.0}}}},
+    {'time': '2026-12-03T18:00:00Z', 'data': {
+        'instant': {'details': {'air_temperature': 7.0, 'wind_speed': 2.0}},
+        'next_6_hours': {'summary': {'symbol_code': 'cloudy'}, 'details': {}}}},
+]}}
+
+
+class WeatherTests(TestCase):
+    """Météo de jeu : MET Norway via le serveur, gardée 3 h, jamais redemandée après un refus."""
+
+    def setUp(self):
+        from app import weather
+        self.weather = weather
+        self.now = datetime(2026, 12, 3, 11, 40, tzinfo=dt_timezone.utc)
+        self.calls = []
+
+    def fetcher(self, *responses):
+        responses = list(responses)
+
+        def fetch(lat, lon, last_modified=''):
+            self.calls.append((lat, lon, last_modified))
+            return responses.pop(0)
+        return fetch
+
+    def test_normalize(self):
+        hours = self.weather.normalize(MET_SAMPLE)
+        self.assertEqual(len(hours), 3)
+        self.assertEqual(hours[0], {'time': '2026-12-03T12:00:00Z', 'temperature': 9.4, 'wind': 18.0, 'rain_chance': 62,
+                                    'precipitation': 0.3, 'symbol': 'lightrain'})
+        self.assertEqual(hours[1]['rain_chance'], 70)
+        self.assertEqual(self.weather.normalize({}), [])
+
+    def test_cache_three_hours_then_if_modified_since(self):
+        fetch = self.fetcher((200, MET_SAMPLE, {'Last-Modified': 'Thu, 03 Dec 2026 11:00:00 GMT',
+                                                'Expires': 'Thu, 03 Dec 2026 11:50:00 GMT'}),
+                             (304, None, {}))
+        self.weather.forecast(48.85661, 2.35222, now=self.now, fetch=fetch)
+        self.assertEqual(self.calls, [(48.86, 2.35, '')])
+        self.weather.forecast(48.8559, 2.3471, now=self.now + timedelta(hours=2, minutes=59), fetch=fetch)
+        self.assertEqual(len(self.calls), 1)
+        hours = self.weather.forecast(48.86, 2.35, now=self.now + timedelta(hours=3, minutes=1), fetch=fetch)
+        self.assertEqual(self.calls[1], (48.86, 2.35, 'Thu, 03 Dec 2026 11:00:00 GMT'))
+        self.assertEqual(hours[0]['time'], '2026-12-03T14:00:00Z')
+
+    def test_refusal_stops_requests(self):
+        fetch = self.fetcher((429, None, {}))
+        with self.assertRaises(self.weather.WeatherUnavailable):
+            self.weather.forecast(43.3, 5.4, now=self.now, fetch=fetch)
+        with self.assertRaises(self.weather.WeatherUnavailable):
+            self.weather.forecast(43.3, 5.4, now=self.now + timedelta(hours=2), fetch=fetch)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_view(self):
+        client = APIClient()
+        self.assertEqual(client.get('/api/weather/').status_code, 400)
+        self.assertEqual(client.get('/api/weather/?lat=120&lon=2').status_code, 400)
+        hours = [{'time': '2026-12-03T12:00:00Z', 'temperature': 9.4, 'wind': 18.0, 'rain_chance': 62,
+                  'precipitation': 0.3, 'symbol': 'lightrain'}]
+        with patch('app.weather.forecast', return_value=hours):
+            r = client.get('/api/weather/?lat=48.85&lon=2.35')
+        self.assertEqual((r.status_code, r.json()['hours'], r.json()['source']['name']), (200, hours, 'MET Norway'))
+        with patch('app.weather.forecast', side_effect=self.weather.WeatherUnavailable()):
+            self.assertEqual(client.get('/api/weather/?lat=48.85&lon=2.35').status_code, 503)

@@ -3796,3 +3796,90 @@ class AppVersionView(APIView):
             'message_text': config.update_message,
             'updated_at': config.updated_at,
         }, status=status.HTTP_200_OK)
+
+
+# --- Clubs OpenStreetMap et météo de jeu (app : carte des clubs, « Créer un match ici », fiche club) -----------------
+
+from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+
+
+def _osm_text(data, key):
+    """Valeur texte d'un champ, même si le client l'envoie en nombre (évite les erreurs 500)."""
+    value = data.get(key, '')
+    return str(value).strip() if value is not None else ''
+
+
+class ClubFromOSMThrottle(UserRateThrottle):
+    rate = '20/min'
+
+
+class ClubFromOSMView(APIView):
+    """Ajoute à PadelUp un club trouvé sur OpenStreetMap (pour y créer un match).
+    Le serveur relit le lieu chez OpenStreetMap (pas de données inventées) ; s'il connaît déjà le club, il le renvoie."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ClubFromOSMThrottle]
+
+    def post(self, request):
+        import re
+        from . import opendata
+        from .osm_clubs import save_osm_club
+        osm_id = _osm_text(request.data, 'osm_id')
+        m = re.fullmatch(r'(node|way|relation)/(\d{1,15})', osm_id)
+        if not m:
+            return Response({'error': 'Identifiant OpenStreetMap invalide'}, status=status.HTTP_400_BAD_REQUEST)
+        existing = Club.objects.filter(osm_id=osm_id).first()
+        if existing:
+            return Response(ClubSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
+        try:
+            # Un seul passage sur les serveurs OSM, 12 s chacun : la requête ne doit jamais dépasser le délai du serveur.
+            elements = opendata.run_query(opendata.element_query(m.group(1), m.group(2)), retries=0, timeout=12, pause=0)
+        except RuntimeError:
+            # OpenStreetMap injoignable : on se contente des données envoyées par l'app, bornées et marquées « osm »
+            # (le nom et la position suffisent pour créer un match).
+            try:
+                lat, lon = float(request.data.get('latitude')), float(request.data.get('longitude'))
+            except (TypeError, ValueError):
+                return Response({'error': 'OpenStreetMap est indisponible, réessaie dans un instant'},
+                                status=status.HTTP_502_BAD_GATEWAY)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
+            club, _ = save_osm_club({'id': osm_id, 'name': _osm_text(request.data, 'name')[:200] or 'Terrains de padel',
+                                     'lat': lat, 'lon': lon, 'city': _osm_text(request.data, 'city')[:100]}, update=False)
+            return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+        tags = (elements[0].get('tags') or {}) if elements else {}
+        if not elements or 'padel' not in (tags.get('sport') or ''):
+            return Response({'error': "Ce lieu n'est pas un club de padel sur OpenStreetMap"},
+                            status=status.HTTP_404_NOT_FOUND)
+        clubs = opendata.group_clubs(elements)
+        if not clubs:
+            return Response({'error': 'Lieu privé ou incomplet sur OpenStreetMap'}, status=status.HTTP_404_NOT_FOUND)
+        data = clubs[0]
+        if not data.get('name'):
+            data['name'] = _osm_text(request.data, 'name')[:200] or 'Terrains de padel'
+        club, _ = save_osm_club(data)
+        return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+
+class WeatherThrottle(AnonRateThrottle):
+    rate = '60/min'
+
+
+class WeatherView(APIView):
+    """Météo de jeu d'un club : les prochaines heures (MET Norway), gardées 3 h par le serveur. GET ?lat=..&lon=.."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+    throttle_classes = [WeatherThrottle]
+
+    def get(self, request):
+        from . import weather
+        try:
+            lat, lon = float(request.query_params.get('lat')), float(request.query_params.get('lon'))
+        except (TypeError, ValueError):
+            return Response({'error': 'Position manquante'}, status=status.HTTP_400_BAD_REQUEST)
+        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+            return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            hours = weather.forecast(lat, lon)
+        except weather.WeatherUnavailable:
+            return Response({'error': 'Météo indisponible pour le moment'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        return Response({'source': weather.SOURCE, 'hours': hours}, status=status.HTTP_200_OK)
