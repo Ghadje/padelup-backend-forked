@@ -1162,3 +1162,39 @@ class WeatherTests(TestCase):
         self.assertEqual((r.status_code, r.json()['hours'], r.json()['source']['name']), (200, hours, 'MET Norway'))
         with patch('app.weather.forecast', side_effect=self.weather.WeatherUnavailable()):
             self.assertEqual(client.get('/api/weather/?lat=48.85&lon=2.35').status_code, 503)
+
+
+class CleanClubsTests(TestCase):
+    """nettoyer_clubs : notes sans avis et prix par défaut retirés ; vraies valeurs et clubs gardés."""
+
+    def club(self, name, **extra):
+        return Club.objects.create(name=name, address='1 rue', city='Alger', postal_code='16000', latitude=36.75,
+                                   longitude=3.05, phone='0000000000', email='c@example.com', **extra)
+
+    def test_clean(self):
+        from decimal import Decimal
+        from io import StringIO
+        from django.core.management import call_command
+        from app.models import Court
+        fake = self.club('Note inventée', rating=Decimal('4.0'))
+        real = self.club('Vrais avis', rating=Decimal('4.5'), review_count=12)
+        placeholder = self.club('Sans terrain')
+        priced = self.club('Avec terrain')
+        Court.objects.create(club=priced, name='Court 1')
+        own_price = self.club('Prix saisi', price_min=Decimal('20'), price_max=Decimal('40'))
+
+        out = StringIO()
+        call_command('nettoyer_clubs', stdout=out)
+        self.assertIn('Aperçu seulement', out.getvalue())
+        fake.refresh_from_db()
+        self.assertEqual(fake.rating, Decimal('4.0'))
+
+        call_command('nettoyer_clubs', '--apply', stdout=StringIO())
+        for c in (fake, real, placeholder, priced, own_price):
+            c.refresh_from_db()
+        self.assertEqual(fake.rating, 0)
+        self.assertEqual(real.rating, Decimal('4.5'))
+        self.assertEqual((placeholder.price_min, placeholder.price_max), (0, 0))
+        self.assertEqual((priced.price_min, priced.price_max), (Decimal('25'), Decimal('60')))
+        self.assertEqual((own_price.price_min, own_price.price_max), (Decimal('20'), Decimal('40')))
+        self.assertEqual(Club.objects.count(), 5)
