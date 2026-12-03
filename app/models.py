@@ -1386,6 +1386,20 @@ def save_user_profile(sender, instance, created, **kwargs):
         instance.profile.save()
 
 
+class ApiUsage(models.Model):
+    """Appels facturés à un service payant, par jour (Google Places : voir app/google_places.py)."""
+    service = models.CharField(max_length=40)
+    day = models.DateField()
+    count = models.PositiveIntegerField(default=0)
+
+    class Meta:
+        unique_together = ('service', 'day')
+        ordering = ['-day']
+
+    def __str__(self):
+        return f'{self.service} {self.day} : {self.count}'
+
+
 class WeatherForecast(models.Model):
     """Prévision MET Norway gardée pour une position arrondie au centième (voir app/weather.py)."""
     key = models.CharField(max_length=32, unique=True)  # « 48.86,2.35 »

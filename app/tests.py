@@ -1279,3 +1279,115 @@ class CleanClubsTests(TestCase):
         self.assertEqual((priced.price_min, priced.price_max), (Decimal('25'), Decimal('60')))
         self.assertEqual((own_price.price_min, own_price.price_max), (Decimal('20'), Decimal('40')))
         self.assertEqual(Club.objects.count(), 5)
+
+
+class GooglePlacesTests(TestCase):
+    """Google Places : clé côté serveur, plafond par jour, filtres, erreurs lisibles par l'app (Google simulé)."""
+
+    SEARCH = {'places': [
+        {'id': 'ChIJpadel000001', 'displayName': {'text': '4Padel Lille'}, 'formattedAddress': '1 Rue X, 59000 Lille, France',
+         'addressComponents': [{'longText': 'Lille', 'types': ['locality']}, {'longText': '59000', 'types': ['postal_code']},
+                               {'longText': 'France', 'shortText': 'FR', 'types': ['country']}],
+         'location': {'latitude': 50.63, 'longitude': 3.06}, 'types': ['sports_complex'], 'businessStatus': 'OPERATIONAL'},
+        {'id': 'ChIJstore00001', 'displayName': {'text': 'Decathlon'}, 'primaryType': 'sporting_goods_store',
+         'location': {'latitude': 50.6, 'longitude': 3.0}},
+        {'id': 'ChIJclosed0001', 'displayName': {'text': 'Old Padel'}, 'businessStatus': 'CLOSED_PERMANENTLY',
+         'location': {'latitude': 50.6, 'longitude': 3.0}},
+        {'id': 'ChIJtennis0001', 'displayName': {'text': 'Tennis Club Roubaix'}, 'types': ['sports_club'],
+         'location': {'latitude': 50.69, 'longitude': 3.17}},
+        {'id': 'ChIJbakery0001', 'displayName': {'text': 'Boulangerie du Padel Shop'}, 'primaryType': 'store',
+         'location': {'latitude': 50.6, 'longitude': 3.0}},
+        {'id': 'ChIJpickle0001', 'displayName': {'text': 'Pickleball Pays de Gex'}, 'types': ['sports_club'],
+         'location': {'latitude': 46.27, 'longitude': 6.08}},
+        {'id': 'ChIJmixed00001', 'displayName': {'text': 'Tennis, badminton et padel de Vernier'}, 'types': ['sports_club'],
+         'location': {'latitude': 46.21, 'longitude': 6.08}},
+    ]}
+    DETAILS = {'id': 'ChIJpadel000001', 'displayName': {'text': '4Padel Lille'}, 'location': {'latitude': 50.63, 'longitude': 3.06},
+               'websiteUri': 'https://playtomic.io/4padel-lille/abc', 'nationalPhoneNumber': '03 20 00 00 00',
+               'rating': 4.6, 'userRatingCount': 213, 'currentOpeningHours': {'openNow': True},
+               'regularOpeningHours': {'weekdayDescriptions': ['lundi: 08:00–23:00']},
+               'photos': [{'name': 'places/ChIJpadel000001/photos/AbCdEfGhIjKl', 'widthPx': 1200, 'heightPx': 800,
+                           'authorAttributions': [{'displayName': 'Marie', 'uri': 'https://maps.google.com/maps/contrib/1'}]},
+                          {'name': '../../etc/passwd'}]}
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='gplaces', email='gplaces@example.com', password='pass12345')
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def env(self, **kw):
+        from unittest import mock
+        values = {'GOOGLE_PLACES_API_KEY': 'k', 'GOOGLE_PLACES_DAILY_LIMIT': '2000', **kw}
+        return mock.patch.dict('os.environ', values)
+
+    def test_not_configured_and_login(self):
+        from unittest import mock
+        with mock.patch.dict('os.environ', {'GOOGLE_PLACES_API_KEY': ''}):
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
+        self.assertEqual((r.status_code, r.json()['code']), (503, 'not_configured'))
+        self.assertEqual(APIClient().get('/api/places/google/', {'lat': 50.63, 'lng': 3.06}).status_code, 401)
+        self.assertEqual(self.client.get('/api/places/google/', {'lat': 'x', 'lng': 3}).status_code, 400)
+
+    def test_search_filters_and_counts(self):
+        from unittest import mock
+        from app.models import ApiUsage
+        with self.env(), mock.patch('app.google_places._request', return_value=self.SEARCH) as req:
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06, 'radius_km': 500})
+        self.assertEqual(r.status_code, 200, r.content)
+        places = r.json()['places']
+        # Pas le magasin, ni le club fermé, ni le pickleball ; le club de tennis reste (souvent avec du padel).
+        self.assertEqual([p['id'] for p in places], ['ChIJpadel000001', 'ChIJtennis0001', 'ChIJmixed00001'])
+        self.assertEqual((places[0]['city'], places[0]['postcode'], places[0]['country']), ('Lille', '59000', 'FR'))
+        method, path, fields, body = req.call_args.args
+        self.assertEqual((method, path, body['textQuery']), ('POST', 'places:searchText', 'padel'))
+        self.assertNotIn('rating', fields)  # recherche facturée au tarif « Pro », pas « Enterprise »
+        rect = body['locationRestriction']['rectangle']
+        self.assertAlmostEqual(rect['high']['latitude'] - rect['low']['latitude'], 2 * 30 / 111.0, places=3)  # 30 km au plus
+        self.assertEqual(ApiUsage.objects.get(service='google_places').count, 1)
+
+    def test_daily_limit(self):
+        from unittest import mock
+        with self.env(GOOGLE_PLACES_DAILY_LIMIT='2'), mock.patch('app.google_places._request', return_value={'places': []}):
+            codes = [self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06}).status_code for _ in range(3)]
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
+        self.assertEqual(codes, [200, 200, 503])
+        self.assertEqual(r.json()['code'], 'quota')
+
+    def test_details_match_and_photo(self):
+        from unittest import mock
+        with self.env(), mock.patch('app.google_places._request', return_value=self.DETAILS):
+            r = self.client.get('/api/places/google/ChIJpadel000001/')
+        self.assertEqual(r.status_code, 200, r.content)
+        p = r.json()['place']
+        self.assertEqual((p['rating'], p['rating_count'], p['open_now'], p['phone']), (4.6, 213, True, '03 20 00 00 00'))
+        self.assertEqual(p['booking'], {'provider': 'playtomic', 'url': 'https://playtomic.io/4padel-lille/abc'})
+        self.assertEqual([ph['name'] for ph in p['photos']], ['places/ChIJpadel000001/photos/AbCdEfGhIjKl'])
+        self.assertEqual(p['photos'][0]['attributions'][0]['name'], 'Marie')
+        self.assertEqual(self.client.get('/api/places/google/bad%20id/').status_code, 400)
+
+        calls = []
+
+        def fake(method, path, fields=None, body=None, params=None):
+            calls.append((path, fields))
+            return {'places': [{'id': 'ChIJpadel000001'}]} if path == 'places:searchText' else self.DETAILS
+        with self.env(), mock.patch('app.google_places._request', side_effect=fake):
+            r = self.client.get('/api/places/google/match/', {'name': 'Padel Horizon', 'lat': 50.63, 'lng': 3.06})
+        self.assertEqual((r.status_code, r.json()['place']['id']), (200, 'ChIJpadel000001'))
+        self.assertEqual(calls[0], ('places:searchText', 'places.id'))  # recherche « IDs only » : gratuite
+        with self.env(), mock.patch('app.google_places._request', return_value={}):
+            self.assertEqual(self.client.get('/api/places/google/match/', {'name': 'X', 'lat': 50.6, 'lng': 3.0}).status_code, 404)
+
+        with self.env(), mock.patch('app.google_places._request', return_value={'photoUri': 'https://lh3.googleusercontent.com/p/xyz'}):
+            r = self.client.get('/api/places/google/photo/', {'name': 'places/ChIJpadel000001/photos/AbCdEfGhIjKl', 'w': 600})
+        self.assertEqual((r.status_code, r['Location']), (302, 'https://lh3.googleusercontent.com/p/xyz'))
+        self.assertEqual(self.client.get('/api/places/google/photo/', {'name': 'https://evil.example/x'}).status_code, 400)
+
+    def test_google_error_is_not_leaked(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        err = urllib.error.HTTPError('u', 403, 'forbidden', {}, io.BytesIO(b'{"error": "API key AIzaSECRET invalid"}'))
+        with self.env(), mock.patch('urllib.request.urlopen', side_effect=err):
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn('AIza', r.content.decode())
