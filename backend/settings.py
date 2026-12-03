@@ -90,6 +90,7 @@ INSTALLED_APPS = [
     'corsheaders',
 
     'app',
+    'store',
 ]
 
 AUTHENTICATION_BACKENDS = [
@@ -257,3 +258,23 @@ EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
 EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', 15))
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'noreply@padelup.com')
 
+
+# PadelUp+ (réservation auto payante) : achats App Store vérifiés par la signature d'Apple (StoreKit 2).
+# APPLE_APP_IDS : « bundle=identifiant Apple de l'app » (le nombre affiché sur App Store Connect), requis pour les achats
+# réels. APPLE_ALLOW_SANDBOX : TestFlight et la vérification d'Apple achètent en « Sandbox ».
+APPLE_BUNDLE_IDS = [b.strip() for b in os.environ.get('APPLE_BUNDLE_IDS', 'com.padelup.padelup-new').split(',') if b.strip()]
+APPLE_APP_IDS = {}
+for _pair in os.environ.get('APPLE_APP_IDS', '').split(','):
+    if '=' in _pair:
+        _bundle, _app_id = _pair.split('=', 1)
+        if _app_id.strip().isdigit():
+            APPLE_APP_IDS[_bundle.strip()] = int(_app_id.strip())
+APPLE_ALLOW_SANDBOX = os.environ.get('APPLE_ALLOW_SANDBOX', 'True').lower() == 'true'
+APPLE_ONLINE_CHECKS = os.environ.get('APPLE_ONLINE_CHECKS', 'False').lower() == 'true'
+# Produits d'abonnement de chaque app (« bundle=mensuel|annuel », séparés par des virgules) et réservations auto offertes.
+AUTOBOOK_PRODUCTS = {}
+for _pair in os.environ.get('AUTOBOOK_PRODUCTS', 'com.padelup.padelup-new=padelup.plus.mensuel|padelup.plus.annuel').split(','):
+    if '=' in _pair:
+        _bundle, _ids = _pair.split('=', 1)
+        AUTOBOOK_PRODUCTS[_bundle.strip()] = [p.strip() for p in _ids.split('|') if p.strip()]
+AUTOBOOK_FREE = int(os.environ.get('AUTOBOOK_FREE', '3'))

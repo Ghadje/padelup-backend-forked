@@ -14,3 +14,4 @@ cryptography>=41.0.0
 firebase-admin>=6.5.0
 sentry-sdk[django]>=2.0.0,<3
 boto3>=1.35
+app-store-server-library>=1.5
