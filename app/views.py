@@ -3799,9 +3799,9 @@ class AppVersionView(APIView):
         }, status=status.HTTP_200_OK)
 
 
-# --- Clubs OpenStreetMap et météo de jeu (app : carte des clubs, « Créer un match ici », fiche club) -----------------
+# --- Clubs OpenStreetMap (app : carte des clubs, « Créer un match ici », fiche club) --------------------------------
 
-from rest_framework.throttling import AnonRateThrottle, UserRateThrottle
+from rest_framework.throttling import UserRateThrottle
 
 
 def _osm_text(data, key):
@@ -4029,28 +4029,3 @@ class GooglePlacePhotoView(APIView):
             resp['Cache-Control'] = 'private, max-age=3600'
             return resp
         return _google_call(run)
-
-
-class WeatherThrottle(AnonRateThrottle):
-    rate = '60/min'
-
-
-class WeatherView(APIView):
-    """Météo de jeu d'un club : les prochaines heures (MET Norway), gardées 3 h par le serveur. GET ?lat=..&lon=.."""
-    permission_classes = [AllowAny]
-    authentication_classes = []
-    throttle_classes = [WeatherThrottle]
-
-    def get(self, request):
-        from . import weather
-        try:
-            lat, lon = float(request.query_params.get('lat')), float(request.query_params.get('lon'))
-        except (TypeError, ValueError):
-            return Response({'error': 'Position manquante'}, status=status.HTTP_400_BAD_REQUEST)
-        if not (-90 <= lat <= 90 and -180 <= lon <= 180):
-            return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
-        try:
-            hours = weather.forecast(lat, lon)
-        except weather.WeatherUnavailable:
-            return Response({'error': 'Météo indisponible pour le moment'}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
-        return Response({'source': weather.SOURCE, 'hours': hours}, status=status.HTTP_200_OK)

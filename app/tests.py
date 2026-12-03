@@ -1032,7 +1032,7 @@ class AlertTests(TestCase):
         self.assertEqual(client.post('/api/admin/dashboard/backups/').status_code, 409)
 
 
-# --- Clubs OpenStreetMap et météo de jeu ---------------------------------------------------------------------------
+# --- Clubs OpenStreetMap -----------------------------------------------------------------------------------------------
 
 from datetime import datetime, timezone as dt_timezone
 
@@ -1168,81 +1168,6 @@ class OpenDataFrClubsTests(TestCase):
         with patch('app.sirene_clubs.fetch_establishment', side_effect=OSError('injoignable')):
             self.assertEqual(self.post(osm_id='sirene/33333333300033', latitude=50.6, longitude=3.0).status_code, 502)
         self.assertEqual(self.post(osm_id='sirene/123').status_code, 400)
-
-
-MET_SAMPLE = {'properties': {'timeseries': [
-    {'time': '2026-12-03T12:00:00Z', 'data': {
-        'instant': {'details': {'air_temperature': 9.4, 'wind_speed': 5.0}},
-        'next_1_hours': {'summary': {'symbol_code': 'lightrain'},
-                         'details': {'precipitation_amount': 0.3, 'probability_of_precipitation': 62.4}}}},
-    {'time': '2026-12-03T13:00:00Z', 'data': {
-        'instant': {'details': {'air_temperature': 10.1, 'wind_speed': 3.0}},
-        'next_1_hours': {'summary': {'symbol_code': 'cloudy'}, 'details': {'precipitation_amount': 0.6}}}},
-    {'time': '2026-12-03T14:00:00Z', 'data': {
-        'instant': {'details': {'air_temperature': 10.5, 'wind_speed': 2.0}},
-        'next_1_hours': {'summary': {'symbol_code': 'partlycloudy_day'}, 'details': {'precipitation_amount': 0.0}}}},
-    {'time': '2026-12-03T18:00:00Z', 'data': {
-        'instant': {'details': {'air_temperature': 7.0, 'wind_speed': 2.0}},
-        'next_6_hours': {'summary': {'symbol_code': 'cloudy'}, 'details': {}}}},
-]}}
-
-
-class WeatherTests(TestCase):
-    """Météo de jeu : MET Norway via le serveur, gardée 3 h, jamais redemandée après un refus."""
-
-    def setUp(self):
-        from app import weather
-        self.weather = weather
-        self.now = datetime(2026, 12, 3, 11, 40, tzinfo=dt_timezone.utc)
-        self.calls = []
-
-    def fetcher(self, *responses):
-        responses = list(responses)
-
-        def fetch(lat, lon, last_modified=''):
-            self.calls.append((lat, lon, last_modified))
-            return responses.pop(0)
-        return fetch
-
-    def test_normalize(self):
-        hours = self.weather.normalize(MET_SAMPLE)
-        self.assertEqual(len(hours), 3)
-        self.assertEqual(hours[0], {'time': '2026-12-03T12:00:00Z', 'temperature': 9.4, 'wind': 18.0, 'rain_chance': 62,
-                                    'precipitation': 0.3, 'symbol': 'lightrain'})
-        self.assertEqual(hours[1]['rain_chance'], 70)
-        self.assertEqual(self.weather.normalize({}), [])
-
-    def test_cache_three_hours_then_if_modified_since(self):
-        fetch = self.fetcher((200, MET_SAMPLE, {'Last-Modified': 'Thu, 03 Dec 2026 11:00:00 GMT',
-                                                'Expires': 'Thu, 03 Dec 2026 11:50:00 GMT'}),
-                             (304, None, {}))
-        self.weather.forecast(48.85661, 2.35222, now=self.now, fetch=fetch)
-        self.assertEqual(self.calls, [(48.86, 2.35, '')])
-        self.weather.forecast(48.8559, 2.3471, now=self.now + timedelta(hours=2, minutes=59), fetch=fetch)
-        self.assertEqual(len(self.calls), 1)
-        hours = self.weather.forecast(48.86, 2.35, now=self.now + timedelta(hours=3, minutes=1), fetch=fetch)
-        self.assertEqual(self.calls[1], (48.86, 2.35, 'Thu, 03 Dec 2026 11:00:00 GMT'))
-        self.assertEqual(hours[0]['time'], '2026-12-03T14:00:00Z')
-
-    def test_refusal_stops_requests(self):
-        fetch = self.fetcher((429, None, {}))
-        with self.assertRaises(self.weather.WeatherUnavailable):
-            self.weather.forecast(43.3, 5.4, now=self.now, fetch=fetch)
-        with self.assertRaises(self.weather.WeatherUnavailable):
-            self.weather.forecast(43.3, 5.4, now=self.now + timedelta(hours=2), fetch=fetch)
-        self.assertEqual(len(self.calls), 1)
-
-    def test_view(self):
-        client = APIClient()
-        self.assertEqual(client.get('/api/weather/').status_code, 400)
-        self.assertEqual(client.get('/api/weather/?lat=120&lon=2').status_code, 400)
-        hours = [{'time': '2026-12-03T12:00:00Z', 'temperature': 9.4, 'wind': 18.0, 'rain_chance': 62,
-                  'precipitation': 0.3, 'symbol': 'lightrain'}]
-        with patch('app.weather.forecast', return_value=hours):
-            r = client.get('/api/weather/?lat=48.85&lon=2.35')
-        self.assertEqual((r.status_code, r.json()['hours'], r.json()['source']['name']), (200, hours, 'MET Norway'))
-        with patch('app.weather.forecast', side_effect=self.weather.WeatherUnavailable()):
-            self.assertEqual(client.get('/api/weather/?lat=48.85&lon=2.35').status_code, 503)
 
 
 class CleanClubsTests(TestCase):

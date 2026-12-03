@@ -86,9 +86,8 @@ from .views import (
     SavedClubView,
     # App Version
     AppVersionView,
-    # Clubs OpenStreetMap et météo de jeu
+    # Clubs OpenStreetMap
     ClubFromOSMView,
-    WeatherView,
     GooglePadelPlacesView,
     GooglePlaceDetailsView,
     GooglePlacePhotoView,
@@ -125,7 +124,6 @@ urlpatterns = [
     path('clubs/from-osm/', ClubFromOSMView.as_view(), name='club_from_osm'),
     path('clubs/booking-info/', ClubBookingInfoView.as_view(), name='club_booking_info'),
     path('clubs/booking-info/bulk/', ClubBookingInfoBulkView.as_view(), name='club_booking_info_bulk'),
-    path('weather/', WeatherView.as_view(), name='weather'),
     path('places/google/', GooglePadelPlacesView.as_view(), name='google_places'),
     path('places/google/match/', GooglePlaceDetailsView.as_view(), name='google_place_match'),
     path('places/google/photo/', GooglePlacePhotoView.as_view(), name='google_place_photo'),

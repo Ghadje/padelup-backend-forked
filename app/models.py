@@ -1400,18 +1400,6 @@ class ApiUsage(models.Model):
         return f'{self.service} {self.day} : {self.count}'
 
 
-class WeatherForecast(models.Model):
-    """Prévision MET Norway gardée pour une position arrondie au centième (voir app/weather.py)."""
-    key = models.CharField(max_length=32, unique=True)  # « 48.86,2.35 »
-    hours = models.JSONField(default=list, blank=True)
-    fetched_at = models.DateTimeField()
-    expires_at = models.DateTimeField()
-    last_modified = models.CharField(max_length=64, blank=True)
-
-    def __str__(self):
-        return f'Météo {self.key}'
-
-
 class ClubBookingInfo(models.Model):
     """« Comment réserver ici ? » d'un joueur pour un club (voir app/booking_info.py). Une réponse par joueur et par
     club ; données des joueurs PadelUp, rien n'est copié d'une plateforme."""
