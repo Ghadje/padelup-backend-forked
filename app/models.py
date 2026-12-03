@@ -1410,3 +1410,32 @@ class WeatherForecast(models.Model):
 
     def __str__(self):
         return f'Météo {self.key}'
+
+
+class ClubBookingInfo(models.Model):
+    """« Comment réserver ici ? » d'un joueur pour un club (voir app/booking_info.py). Une réponse par joueur et par
+    club ; données des joueurs PadelUp, rien n'est copié d'une plateforme."""
+    METHOD_CHOICES = [
+        ('playtomic', 'Playtomic'),
+        ('anybuddy', 'Anybuddy'),
+        ('site', 'Site de réservation du club'),
+        ('phone', 'Téléphone'),
+        ('members', 'Réservé aux adhérents'),
+    ]
+    club_ref = models.CharField(max_length=320, db_index=True)  # « way/123 », « google/<id> », « club/<id> »…
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='club_booking_infos')
+    method = models.CharField(max_length=20, choices=METHOD_CHOICES)
+    url = models.URLField(max_length=500, blank=True)
+    phone = models.CharField(max_length=40, blank=True)
+    system = models.CharField(max_length=60, blank=True)  # logiciel reconnu à l'adresse (Doinsport, Ten'Up…)
+    release_days = models.PositiveSmallIntegerField(null=True, blank=True)  # ouverture : J-x…
+    release_minutes = models.PositiveSmallIntegerField(null=True, blank=True)  # … à hh:mm (minutes depuis minuit)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        unique_together = ('club_ref', 'user')
+        ordering = ['-updated_at']
+
+    def __str__(self):
+        return f'{self.club_ref} : {self.method}'

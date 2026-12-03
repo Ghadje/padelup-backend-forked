@@ -1391,3 +1391,64 @@ class GooglePlacesTests(TestCase):
             r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
         self.assertEqual(r.status_code, 502)
         self.assertNotIn('AIza', r.content.decode())
+
+
+class ClubBookingInfoTests(TestCase):
+    """« Comment réserver ici ? » : réponses des joueurs, regroupées, la plus confirmée d'abord."""
+
+    PT = 'https://playtomic.io/padel-gex/0b7d8c5e-1234-4abc-9def-0123456789ab?utm=share'
+
+    def setUp(self):
+        self.a, self.b, self.c = (User.objects.create_user(username=n, email=f'{n}@example.com', password='pass12345')
+                                  for n in ('resa_a', 'resa_b', 'resa_c'))
+        self.client = APIClient()
+
+    def post(self, user, **data):
+        self.client.force_authenticate(user)
+        return self.client.post('/api/clubs/booking-info/', {'ref': 'way/123', **data}, format='json')
+
+    def test_validation(self):
+        self.assertEqual(APIClient().get('/api/clubs/booking-info/', {'ref': 'way/123'}).status_code, 401)
+        cases = [
+            ({'ref': 'nimporte quoi', 'method': 'phone', 'phone': '0450000000'}, 'Club inconnu.'),
+            ({'method': 'fax'}, 'Choisis comment on réserve ce club.'),
+            ({'method': 'playtomic', 'url': 'https://playtomic.com/clubs/padel-gex'}, 'Lien Playtomic incomplet'),
+            ({'method': 'anybuddy', 'url': 'https://www.doinsport.club/x'}, 'Ce n\'est pas un lien Anybuddy.'),
+            ({'method': 'site', 'url': 'javascript:alert(1)'}, 'Adresse du site invalide.'),
+            ({'method': 'phone', 'phone': '12'}, 'Numéro de téléphone invalide.'),
+            ({'method': 'members', 'release_days': 90, 'release_minutes': 0}, 'Ouverture des réservations invalide.'),
+        ]
+        for data, error in cases:
+            self.client.force_authenticate(self.a)
+            r = self.client.post('/api/clubs/booking-info/', {'ref': 'way/123', **data}, format='json')
+            self.assertEqual(r.status_code, 400, data)
+            self.assertIn(error, r.json()['error'])
+
+    def test_votes_links_and_release(self):
+        from app.models import ClubBookingInfo
+        # Un lien Playtomic donné comme « site » est reconnu comme Playtomic.
+        r = self.post(self.a, method='site', url=self.PT, release_days=7, release_minutes=0)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.post(self.b, method='playtomic', url='playtomic.io/padel-gex/0b7d8c5e-1234-4abc-9def-0123456789ab')
+        self.post(self.c, method='site', url='https://padel-gex.doinsport.club/reservation')
+        r = self.client.get('/api/clubs/booking-info/', {'ref': 'way/123'})
+        answers = r.json()['answers']
+        self.assertEqual([(x['method'], x['votes']) for x in answers], [('playtomic', 2), ('site', 1)])
+        self.assertEqual((answers[0]['release_days'], answers[0]['release_minutes']), (7, 0))
+        self.assertEqual(answers[1]['system'], 'Doinsport')
+        self.assertTrue(answers[1]['mine'])  # dernier connecté : resa_c
+        # Une seule réponse par joueur : la nouvelle remplace l'ancienne.
+        self.post(self.c, method='phone', phone='04 50 00 00 00')
+        self.assertEqual(ClubBookingInfo.objects.filter(club_ref='way/123').count(), 3)
+        # Plusieurs clubs d'un coup (onglets de la carte).
+        self.client.force_authenticate(self.a)
+        self.client.post('/api/clubs/booking-info/', {'ref': 'google/ChIJabcdefghij', 'method': 'anybuddy',
+                                                      'url': 'https://www.anybuddyapp.com/fr/club/padel-gex'}, format='json')
+        r = self.client.get('/api/clubs/booking-info/bulk/', {'refs': 'way/123,google/ChIJabcdefghij,way/999,bad ref'})
+        clubs = r.json()['clubs']
+        self.assertEqual(set(clubs), {'way/123', 'google/ChIJabcdefghij'})
+        self.assertEqual((clubs['way/123']['method'], clubs['way/123']['votes']), ('playtomic', 2))
+        self.assertEqual(clubs['google/ChIJabcdefghij']['method'], 'anybuddy')
+        # Retirer sa réponse.
+        r = self.client.delete('/api/clubs/booking-info/?ref=google/ChIJabcdefghij')
+        self.assertEqual(r.json()['answers'], [])
