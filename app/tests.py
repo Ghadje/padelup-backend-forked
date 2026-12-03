@@ -1089,6 +1089,87 @@ class ClubFromOSMTests(TestCase):
         self.assertEqual(self.post(osm_id='node/44', latitude=95, longitude=2).status_code, 400)
 
 
+RES_RECORDS = [
+    {'inst_numero': 'I595080012', 'inst_nom': 'FOOTSAL RONCQ', 'inst_adresse': "2 bis Avenue de l'Europe", 'inst_cp': '59223',
+     'new_name': 'Roncq', 'equip_coordonnees': {'lat': 50.75, 'lon': 3.12}, 'equip_nature': 'Intérieur',
+     'inst_hs_bool': 'Non', 'equip_url': 'www.footsal.fr'},
+    {'inst_numero': 'I595080012', 'inst_nom': 'FOOTSAL RONCQ', 'inst_adresse': '', 'inst_cp': '59223', 'new_name': 'Roncq',
+     'equip_coordonnees': {'lat': 50.7502, 'lon': 3.1202}, 'equip_nature': 'Découvert', 'inst_hs_bool': 'Non', 'equip_url': None},
+    {'inst_numero': 'I000000001', 'inst_nom': 'Hors service', 'equip_coordonnees': {'lat': 48.0, 'lon': 2.0}, 'inst_hs_bool': 'Oui'},
+]
+
+
+def sirene_row(**kw):
+    row = {'siret': '12345678900021', 'company': 'COPAINS COMPANY', 'full_name': 'COPAINS COMPANY (ALL IN PADEL)',
+           'signs': [], 'address': '12 RUE DU SPORT 59000 LILLE', 'postcode': '59000', 'city': 'LILLE',
+           'lat': '50.63', 'lon': '3.06', 'open': True, 'naf': '93.11Z', 'legal': '5710', 'head_office': False}
+    row.update(kw)
+    return row
+
+
+class OpenDataFrClubsTests(TestCase):
+    """Clubs français absents d'OpenStreetMap : Recensement des équipements sportifs et répertoire Sirene."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='fr', email='fr@example.com', password='pass12345')
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=self.user).key)
+
+    def post(self, **body):
+        return self.client.post('/api/clubs/from-osm/', body, format='json')
+
+    def test_res_group_and_merge(self):
+        from app import res_clubs
+        clubs = res_clubs.group(RES_RECORDS)
+        self.assertEqual([(c['id'], c['name'], c['courts'], c['website']) for c in clubs],
+                         [('res/I595080012', 'Footsal Roncq', 2, 'https://www.footsal.fr')])
+        self.assertIsNone(res_clubs.parse_id('res/I59"or 1=1'))
+        self.assertEqual(res_clubs.fetch_installation('I1" or "1"="1'), [])
+        osm_near = {'id': 'way/2', 'name': '', 'lat': 50.7505, 'lon': 3.1205, 'courts': 0}
+        merged, added, completed = res_clubs.merge([osm_near], clubs)
+        self.assertEqual((len(merged), added, completed, osm_near['name']), (1, 0, 1, 'Footsal Roncq'))
+
+    def test_res_add_for_match(self):
+        with patch('app.res_clubs.fetch_installation', return_value=RES_RECORDS[:2]) as fetch:
+            r = self.post(osm_id='res/I595080012', name='ignoré')
+            self.assertEqual(r.status_code, 201, r.content)
+            club = Club.objects.get(osm_id='res/I595080012')
+            self.assertEqual((club.source, club.name, club.city, float(club.price_min)), ('res', 'Footsal Roncq', 'Roncq', 0))
+            self.assertEqual(self.post(osm_id='res/I595080012').status_code, 200)
+            self.assertEqual(fetch.call_count, 1)
+        with patch('app.res_clubs.fetch_installation', return_value=[]):
+            self.assertEqual(self.post(osm_id='res/I999999999').status_code, 404)
+        with patch('app.res_clubs.fetch_installation', side_effect=OSError('injoignable')):
+            self.assertEqual(self.post(osm_id='res/I888888888', name='Padel', latitude=50.6, longitude=3.0).status_code, 201)
+            self.assertEqual(Club.objects.get(osm_id='res/I888888888').source, 'res')
+            self.assertEqual(self.post(osm_id='res/I777777777').status_code, 502)
+        self.assertEqual(self.post(osm_id='res/xyz').status_code, 400)
+
+    def test_sirene_venue_rules(self):
+        from app import sirene_clubs
+        self.assertTrue(sirene_clubs.is_venue(sirene_row()))
+        self.assertEqual(sirene_clubs.to_club(sirene_row())['name'], 'All In Padel')
+        self.assertFalse(sirene_clubs.is_venue(sirene_row(address='3 RUE DES LILAS APT 12 59000 LILLE')))
+        self.assertFalse(sirene_clubs.is_venue(sirene_row(legal='1000')))  # entrepreneur individuel
+        self.assertFalse(sirene_clubs.is_venue(sirene_row(head_office=True)))  # siège en ville
+        self.assertTrue(sirene_clubs.is_venue(sirene_row(head_office=True, address='ZA DU MOULIN 59000 LILLE')))
+        self.assertIsNone(sirene_clubs.fetch_establishment('1 or 1=1'))
+
+    def test_sirene_add_for_match(self):
+        with patch('app.sirene_clubs.fetch_establishment', return_value=sirene_row()) as fetch:
+            r = self.post(osm_id='sirene/12345678900021', name='ignoré')
+            self.assertEqual(r.status_code, 201, r.content)
+            club = Club.objects.get(osm_id='sirene/12345678900021')
+            self.assertEqual((club.source, club.name, club.city), ('sirene', 'All In Padel', 'Lille'))
+            self.assertEqual(self.post(osm_id='sirene/12345678900021').status_code, 200)
+            self.assertEqual(fetch.call_count, 1)
+        with patch('app.sirene_clubs.fetch_establishment', return_value=sirene_row(siret='22222222200022', head_office=True)):
+            self.assertEqual(self.post(osm_id='sirene/22222222200022').status_code, 404)
+        with patch('app.sirene_clubs.fetch_establishment', side_effect=OSError('injoignable')):
+            self.assertEqual(self.post(osm_id='sirene/33333333300033', latitude=50.6, longitude=3.0).status_code, 502)
+        self.assertEqual(self.post(osm_id='sirene/123').status_code, 400)
+
+
 MET_SAMPLE = {'properties': {'timeseries': [
     {'time': '2026-12-03T12:00:00Z', 'data': {
         'instant': {'details': {'air_temperature': 9.4, 'wind_speed': 5.0}},

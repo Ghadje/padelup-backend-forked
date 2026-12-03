@@ -3821,9 +3821,13 @@ class ClubFromOSMView(APIView):
 
     def post(self, request):
         import re
-        from . import opendata
+        from . import opendata, res_clubs, sirene_clubs
         from .osm_clubs import save_osm_club
         osm_id = _osm_text(request.data, 'osm_id')
+        if res_clubs.parse_id(osm_id):
+            return self._from_res(request, osm_id)
+        if sirene_clubs.parse_id(osm_id):
+            return self._from_sirene(request, osm_id)
         m = re.fullmatch(r'(node|way|relation)/(\d{1,15})', osm_id)
         if not m:
             return Response({'error': 'Identifiant OpenStreetMap invalide'}, status=status.HTTP_400_BAD_REQUEST)
@@ -3857,6 +3861,58 @@ class ClubFromOSMView(APIView):
         if not data.get('name'):
             data['name'] = _osm_text(request.data, 'name')[:200] or 'Terrains de padel'
         club, _ = save_osm_club(data)
+        return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+    def _from_res(self, request, ident):
+        """Installation du Recensement des équipements sportifs (« res/I595080012 », ministère des Sports, Licence
+        Ouverte 2.0) : relue sur data ES."""
+        from . import res_clubs
+        from .osm_clubs import save_osm_club
+        existing = Club.objects.filter(osm_id=ident).first()
+        if existing:
+            return Response(ClubSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
+        try:
+            clubs = res_clubs.group(res_clubs.fetch_installation(res_clubs.parse_id(ident)))
+        except Exception:
+            # Site du ministère injoignable : nom et position envoyés par l'app, bornés, comme pour OpenStreetMap.
+            try:
+                lat, lon = float(request.data.get('latitude')), float(request.data.get('longitude'))
+            except (TypeError, ValueError):
+                return Response({'error': 'Le recensement des équipements sportifs est indisponible, réessaie dans un instant'},
+                                status=status.HTTP_502_BAD_GATEWAY)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
+            club, _ = save_osm_club({'id': ident, 'name': _osm_text(request.data, 'name')[:200] or 'Terrains de padel',
+                                     'lat': lat, 'lon': lon, 'city': _osm_text(request.data, 'city')[:100]},
+                                    update=False, source='res')
+            return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+        if not clubs:
+            return Response({'error': "Cette installation n'a pas de piste de padel dans le recensement"},
+                            status=status.HTTP_404_NOT_FOUND)
+        data = clubs[0]
+        if not data.get('name'):
+            data['name'] = _osm_text(request.data, 'name')[:200] or 'Terrains de padel'
+        club, _ = save_osm_club(data, source='res')
+        return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+    def _from_sirene(self, request, ident):
+        """Centre de padel du répertoire Sirene (« sirene/<siret> », INSEE, Licence Ouverte 2.0) : l'établissement est
+        relu sur l'API publique Recherche d'entreprises et doit toujours ressembler à un lieu de jeu (jamais un siège
+        en ville ni une adresse de logement, voir sirene_clubs.is_venue)."""
+        from . import sirene_clubs
+        from .osm_clubs import save_osm_club
+        existing = Club.objects.filter(osm_id=ident).first()
+        if existing:
+            return Response(ClubSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
+        try:
+            row = sirene_clubs.fetch_establishment(sirene_clubs.parse_id(ident))
+        except Exception:
+            return Response({'error': 'Le répertoire Sirene est indisponible, réessaie dans un instant'},
+                            status=status.HTTP_502_BAD_GATEWAY)
+        if not row or not sirene_clubs.is_venue(row):
+            return Response({'error': "Cet établissement n'est pas un centre de padel en activité"},
+                            status=status.HTTP_404_NOT_FOUND)
+        club, _ = save_osm_club(sirene_clubs.to_club(row), source='sirene')
         return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
 
 

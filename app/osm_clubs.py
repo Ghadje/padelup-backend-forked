@@ -7,7 +7,7 @@ from decimal import Decimal
 from .models import Club
 
 
-def save_osm_club(c, update=True):
+def save_osm_club(c, update=True, source='osm'):
     email = (c.get('email') or '').strip()
     defaults = {
         'name': (c.get('name') or 'Terrains de padel')[:200],
@@ -20,7 +20,7 @@ def save_osm_club(c, update=True):
         'phone': (c.get('phone') or '')[:20],
         'email': email if '@' in email else '',
         'amenities': ['Terrains couverts'] if c.get('indoor') else [],
-        'source': 'osm',
+        'source': source,
         # Pas de prix inventé : les valeurs par défaut (25-60 €) ne valent que pour les clubs saisis à la main.
         'price_min': Decimal('0'),
         'price_max': Decimal('0'),
@@ -28,7 +28,7 @@ def save_osm_club(c, update=True):
     club = Club.objects.filter(osm_id=c['id']).first()
     if club is None:
         return Club.objects.create(osm_id=c['id'], opening_hours={}, **defaults), True
-    if update and club.source == 'osm':
+    if update and club.source == source:
         for k, v in defaults.items():
             setattr(club, k, v)
         club.save()
