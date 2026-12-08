@@ -1377,3 +1377,33 @@ class ClubBookingInfoTests(TestCase):
         # Retirer sa réponse.
         r = self.client.delete('/api/clubs/booking-info/?ref=google/ChIJabcdefghij')
         self.assertEqual(r.json()['answers'], [])
+
+
+class SyntheticClubsHiddenTests(TestCase):
+    """Liste des clubs : les clubs fictifs du dashboard (« Adresse synthétique - … ») sont cachés aux joueurs."""
+
+    def setUp(self):
+        base = dict(city='Cambrai', postal_code='59400', latitude=50.17, longitude=3.23, phone='0000000000')
+        Club.objects.create(name='Padel Garden Cambrai', address='Adresse synthétique - 59400 Cambrai',
+                            email='garden@example.invalid', **base)
+        Club.objects.create(name='Vrai club', address='3 rue du Padel', email='contact@vrai.fr', **base)
+
+    def names(self, client):
+        r = client.get('/api/clubs/', {'page_size': 100})
+        self.assertEqual(r.status_code, 200)
+        return sorted(c['name'] for c in r.data['results'])
+
+    def test_hidden_for_players(self):
+        self.assertEqual(self.names(APIClient()), ['Vrai club'])
+        player = User.objects.create_user('joueur', password='x')
+        client = APIClient()
+        client.force_authenticate(player)
+        self.assertEqual(self.names(client), ['Vrai club'])
+        r = APIClient().get('/api/clubs/', {'search': 'Garden'})
+        self.assertEqual(r.data['results'], [])
+
+    def test_visible_for_dashboard_admins(self):
+        admin = User.objects.create_user('admin', password='x', is_staff=True)
+        client = APIClient()
+        client.force_authenticate(admin)
+        self.assertEqual(self.names(client), ['Padel Garden Cambrai', 'Vrai club'])

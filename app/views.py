@@ -893,6 +893,9 @@ class PublicProfileView(APIView):
 # CLUB APIs
 # ============================================================================
 
+SYNTHETIC_CLUB_ADDRESS = 'Adresse synthétique'
+
+
 class ClubListView(APIView):
     """List and search clubs"""
     permission_classes = [AllowAny]  # Allow public access to clubs
@@ -909,6 +912,11 @@ class ClubListView(APIView):
 
         # Base queryset
         clubs = Club.objects.all()
+
+        # Clubs fictifs du jeu d'essai du dashboard (« Adresse synthétique - … ») : cachés aux joueurs, ils
+        # recouvraient les vrais clubs sur la carte. Les comptes admin et manager du dashboard les voient encore.
+        if not is_manager_or_admin(request.user):
+            clubs = clubs.exclude(address__istartswith=SYNTHETIC_CLUB_ADDRESS)
 
         # If user is a manager (and not an admin), only show clubs they manage
         if request.user.is_authenticated and not is_admin_user(request.user):
