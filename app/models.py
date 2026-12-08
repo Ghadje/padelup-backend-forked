@@ -1427,3 +1427,37 @@ class ClubBookingInfo(models.Model):
 
     def __str__(self):
         return f'{self.club_ref} : {self.method}'
+
+
+class ClubPhoto(models.Model):
+    """Photo d'un club envoyée par un joueur PadelUp (voir app/club_photos.py). Visible de tous une fois validée
+    dans l'admin ; son auteur la voit tout de suite. Les photos des clubs partenaires restent celles du dashboard
+    (Club.primary_photo)."""
+    STATUS_CHOICES = [
+        ('pending', 'À vérifier'),
+        ('approved', 'Validée'),
+        ('rejected', 'Refusée'),
+    ]
+    club_ref = models.CharField(max_length=320, db_index=True)  # « way/123 », « club/<id> »… comme ClubBookingInfo
+    club_name = models.CharField(max_length=200, blank=True)  # pour s'y retrouver dans l'admin
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='club_photos')
+    url = models.URLField(max_length=500)
+    status = models.CharField(max_length=10, choices=STATUS_CHOICES, default='pending', db_index=True)
+    reports = models.PositiveSmallIntegerField(default=0)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.club_name or self.club_ref} ({self.get_status_display()})'
+
+
+class ClubPhotoReport(models.Model):
+    """Signalement d'une photo de club par un joueur (une fois par joueur)."""
+    photo = models.ForeignKey(ClubPhoto, on_delete=models.CASCADE, related_name='report_entries')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='club_photo_reports')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('photo', 'user')

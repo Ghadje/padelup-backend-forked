@@ -6,6 +6,7 @@ from .dashboard_analytics import (
     DashboardBackupsView, DashboardMonitoringView, DashboardSystemView,
 )
 from .booking_info import ClubBookingInfoBulkView, ClubBookingInfoView
+from .club_photos import ClubPhotoReportView, ClubPhotosBulkView, ClubPhotosView
 from .views import (
     # Authentication
     RegisterView,
@@ -124,6 +125,9 @@ urlpatterns = [
     path('clubs/from-osm/', ClubFromOSMView.as_view(), name='club_from_osm'),
     path('clubs/booking-info/', ClubBookingInfoView.as_view(), name='club_booking_info'),
     path('clubs/booking-info/bulk/', ClubBookingInfoBulkView.as_view(), name='club_booking_info_bulk'),
+    path('clubs/photos/', ClubPhotosView.as_view(), name='club_photos'),
+    path('clubs/photos/bulk/', ClubPhotosBulkView.as_view(), name='club_photos_bulk'),
+    path('clubs/photos/<int:photo_id>/report/', ClubPhotoReportView.as_view(), name='club_photo_report'),
     path('places/google/', GooglePadelPlacesView.as_view(), name='google_places'),
     path('places/google/match/', GooglePlaceDetailsView.as_view(), name='google_place_match'),
     path('places/google/photo/', GooglePlacePhotoView.as_view(), name='google_place_photo'),

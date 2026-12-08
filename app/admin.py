@@ -224,3 +224,34 @@ class ClubBookingInfoAdmin(admin.ModelAdmin):
     list_filter = ('method', 'system')
     search_fields = ('club_ref', 'url', 'phone', 'user__username')
     raw_id_fields = ('user',)
+
+
+from django.utils.html import format_html
+
+from .models import ClubPhoto
+
+
+@admin.register(ClubPhoto)
+class ClubPhotoAdmin(admin.ModelAdmin):
+    """Photos de clubs envoyées par les joueurs : à valider avant d'être vues de tous."""
+    list_display = ['apercu', 'club_name', 'club_ref', 'user', 'status', 'reports', 'created_at']
+    list_filter = ['status']
+    search_fields = ['club_name', 'club_ref', 'user__username', 'user__email']
+    readonly_fields = ['apercu_grand', 'url', 'club_ref', 'user', 'reports', 'created_at']
+    actions = ['valider', 'refuser']
+
+    @admin.display(description='Photo')
+    def apercu(self, obj):
+        return format_html('<img src="{}" style="height:60px;border-radius:6px">', obj.url)
+
+    @admin.display(description='Photo')
+    def apercu_grand(self, obj):
+        return format_html('<img src="{}" style="max-height:360px;border-radius:8px">', obj.url)
+
+    @admin.action(description='Valider les photos choisies')
+    def valider(self, request, queryset):
+        queryset.update(status='approved', reports=0)
+
+    @admin.action(description='Refuser les photos choisies')
+    def refuser(self, request, queryset):
+        queryset.update(status='rejected')

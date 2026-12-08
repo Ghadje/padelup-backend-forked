@@ -1407,3 +1407,59 @@ class SyntheticClubsHiddenTests(TestCase):
         client = APIClient()
         client.force_authenticate(admin)
         self.assertEqual(self.names(client), ['Padel Garden Cambrai', 'Vrai club'])
+
+
+class ClubPhotosTests(TestCase):
+    """Photos de clubs des joueurs : à vérifier avant d'être vues de tous, signalables."""
+
+    def setUp(self):
+        from django.core.cache import cache
+        cache.clear()
+        self.alice = User.objects.create_user('alice', password='x')
+        self.bob = User.objects.create_user('bob', password='x')
+
+    def client_for(self, user):
+        c = APIClient()
+        c.force_authenticate(user)
+        return c
+
+    def upload(self, user, ref='way/123'):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        f = SimpleUploadedFile('club.jpg', b'\xff\xd8\xff' + b'0' * 100, content_type='image/jpeg')
+        with patch('app.views._upload_image_to_freeimage', return_value='https://iili.io/abc.jpg'):
+            return self.client_for(user).post('/api/clubs/photos/', {'ref': ref, 'name': 'Padel Break', 'photo': f},
+                                              format='multipart')
+
+    def test_pending_until_approved(self):
+        from app.models import ClubPhoto
+        r = self.upload(self.alice)
+        self.assertEqual(r.status_code, 201)
+        self.assertEqual(r.data['photos'], [{'id': ClubPhoto.objects.get().id, 'url': 'https://iili.io/abc.jpg',
+                                             'mine': True, 'pending': True}])
+        # Les autres ne la voient pas encore, ni dans la liste groupée.
+        self.assertEqual(self.client_for(self.bob).get('/api/clubs/photos/', {'ref': 'way/123'}).data['photos'], [])
+        self.assertEqual(APIClient().get('/api/clubs/photos/bulk/', {'refs': 'way/123'}).data['photos'], {})
+        ClubPhoto.objects.update(status='approved')
+        self.assertEqual(len(APIClient().get('/api/clubs/photos/', {'ref': 'way/123'}).data['photos']), 1)
+        self.assertEqual(APIClient().get('/api/clubs/photos/bulk/', {'refs': 'way/123,club/4'}).data['photos'],
+                         {'way/123': 'https://iili.io/abc.jpg'})
+
+    def test_refused_inputs(self):
+        self.assertEqual(self.upload(self.alice, ref='../../etc').status_code, 400)
+        self.assertEqual(APIClient().post('/api/clubs/photos/', {'ref': 'way/1'}).status_code, 401)
+        self.assertEqual(self.upload(self.alice, ref='playtomic/1b2c3d4e-0000').status_code, 201)
+
+    def test_reports_hide_and_author_deletes(self):
+        from app.models import ClubPhoto
+        self.upload(self.alice)
+        photo = ClubPhoto.objects.get()
+        ClubPhoto.objects.update(status='approved')
+        for i in range(3):
+            u = User.objects.create_user(f'r{i}', password='x')
+            self.client_for(u).post(f'/api/clubs/photos/{photo.id}/report/')
+            self.client_for(u).post(f'/api/clubs/photos/{photo.id}/report/')  # deux fois : compte une seule
+        photo.refresh_from_db()
+        self.assertEqual((photo.reports, photo.status), (3, 'pending'))
+        r = self.client_for(self.alice).post(f'/api/clubs/photos/{photo.id}/report/')
+        self.assertEqual(r.data, {'deleted': True})
+        self.assertFalse(ClubPhoto.objects.exists())
