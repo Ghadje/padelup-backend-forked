@@ -1,3 +1,4 @@
+import math
 import base64
 import logging
 import traceback
@@ -3796,3 +3797,235 @@ class AppVersionView(APIView):
             'message_text': config.update_message,
             'updated_at': config.updated_at,
         }, status=status.HTTP_200_OK)
+
+
+# --- Clubs OpenStreetMap (app : carte des clubs, « Créer un match ici », fiche club) --------------------------------
+
+from rest_framework.throttling import UserRateThrottle
+
+
+def _osm_text(data, key):
+    """Valeur texte d'un champ, même si le client l'envoie en nombre (évite les erreurs 500)."""
+    value = data.get(key, '')
+    return str(value).strip() if value is not None else ''
+
+
+class ClubFromOSMThrottle(UserRateThrottle):
+    rate = '20/min'
+
+
+class ClubFromOSMView(APIView):
+    """Ajoute à PadelUp un club trouvé sur OpenStreetMap (pour y créer un match).
+    Le serveur relit le lieu chez OpenStreetMap (pas de données inventées) ; s'il connaît déjà le club, il le renvoie."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [ClubFromOSMThrottle]
+
+    def post(self, request):
+        import re
+        from . import opendata, res_clubs, sirene_clubs
+        from .osm_clubs import save_osm_club
+        osm_id = _osm_text(request.data, 'osm_id')
+        if res_clubs.parse_id(osm_id):
+            return self._from_res(request, osm_id)
+        if sirene_clubs.parse_id(osm_id):
+            return self._from_sirene(request, osm_id)
+        m = re.fullmatch(r'(node|way|relation)/(\d{1,15})', osm_id)
+        if not m:
+            return Response({'error': 'Identifiant OpenStreetMap invalide'}, status=status.HTTP_400_BAD_REQUEST)
+        existing = Club.objects.filter(osm_id=osm_id).first()
+        if existing:
+            return Response(ClubSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
+        try:
+            # Un seul passage sur les serveurs OSM, 12 s chacun : la requête ne doit jamais dépasser le délai du serveur.
+            elements = opendata.run_query(opendata.element_query(m.group(1), m.group(2)), retries=0, timeout=12, pause=0)
+        except RuntimeError:
+            # OpenStreetMap injoignable : on se contente des données envoyées par l'app, bornées et marquées « osm »
+            # (le nom et la position suffisent pour créer un match).
+            try:
+                lat, lon = float(request.data.get('latitude')), float(request.data.get('longitude'))
+            except (TypeError, ValueError):
+                return Response({'error': 'OpenStreetMap est indisponible, réessaie dans un instant'},
+                                status=status.HTTP_502_BAD_GATEWAY)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
+            club, _ = save_osm_club({'id': osm_id, 'name': _osm_text(request.data, 'name')[:200] or 'Terrains de padel',
+                                     'lat': lat, 'lon': lon, 'city': _osm_text(request.data, 'city')[:100]}, update=False)
+            return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+        tags = (elements[0].get('tags') or {}) if elements else {}
+        if not elements or 'padel' not in (tags.get('sport') or ''):
+            return Response({'error': "Ce lieu n'est pas un club de padel sur OpenStreetMap"},
+                            status=status.HTTP_404_NOT_FOUND)
+        clubs = opendata.group_clubs(elements)
+        if not clubs:
+            return Response({'error': 'Lieu privé ou incomplet sur OpenStreetMap'}, status=status.HTTP_404_NOT_FOUND)
+        data = clubs[0]
+        if not data.get('name'):
+            data['name'] = _osm_text(request.data, 'name')[:200] or 'Terrains de padel'
+        club, _ = save_osm_club(data)
+        return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+    def _from_res(self, request, ident):
+        """Installation du Recensement des équipements sportifs (« res/I595080012 », ministère des Sports, Licence
+        Ouverte 2.0) : relue sur data ES."""
+        from . import res_clubs
+        from .osm_clubs import save_osm_club
+        existing = Club.objects.filter(osm_id=ident).first()
+        if existing:
+            return Response(ClubSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
+        try:
+            clubs = res_clubs.group(res_clubs.fetch_installation(res_clubs.parse_id(ident)))
+        except Exception:
+            # Site du ministère injoignable : nom et position envoyés par l'app, bornés, comme pour OpenStreetMap.
+            try:
+                lat, lon = float(request.data.get('latitude')), float(request.data.get('longitude'))
+            except (TypeError, ValueError):
+                return Response({'error': 'Le recensement des équipements sportifs est indisponible, réessaie dans un instant'},
+                                status=status.HTTP_502_BAD_GATEWAY)
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
+            club, _ = save_osm_club({'id': ident, 'name': _osm_text(request.data, 'name')[:200] or 'Terrains de padel',
+                                     'lat': lat, 'lon': lon, 'city': _osm_text(request.data, 'city')[:100]},
+                                    update=False, source='res')
+            return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+        if not clubs:
+            return Response({'error': "Cette installation n'a pas de piste de padel dans le recensement"},
+                            status=status.HTTP_404_NOT_FOUND)
+        data = clubs[0]
+        if not data.get('name'):
+            data['name'] = _osm_text(request.data, 'name')[:200] or 'Terrains de padel'
+        club, _ = save_osm_club(data, source='res')
+        return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+    def _from_sirene(self, request, ident):
+        """Centre de padel du répertoire Sirene (« sirene/<siret> », INSEE, Licence Ouverte 2.0) : l'établissement est
+        relu sur l'API publique Recherche d'entreprises et doit toujours ressembler à un lieu de jeu (jamais un siège
+        en ville ni une adresse de logement, voir sirene_clubs.is_venue)."""
+        from . import sirene_clubs
+        from .osm_clubs import save_osm_club
+        existing = Club.objects.filter(osm_id=ident).first()
+        if existing:
+            return Response(ClubSerializer(existing, context={'request': request}).data, status=status.HTTP_200_OK)
+        try:
+            row = sirene_clubs.fetch_establishment(sirene_clubs.parse_id(ident))
+        except Exception:
+            return Response({'error': 'Le répertoire Sirene est indisponible, réessaie dans un instant'},
+                            status=status.HTTP_502_BAD_GATEWAY)
+        if not row or not sirene_clubs.is_venue(row):
+            return Response({'error': "Cet établissement n'est pas un centre de padel en activité"},
+                            status=status.HTTP_404_NOT_FOUND)
+        club, _ = save_osm_club(sirene_clubs.to_club(row), source='sirene')
+        return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
+
+
+class GooglePlacesThrottle(UserRateThrottle):
+    scope = 'google_places'
+    rate = '40/min'
+
+
+class GooglePhotoThrottle(UserRateThrottle):
+    scope = 'google_photos'
+    rate = '120/min'
+
+
+def _google_call(fn):
+    """Réponse d'un appel à Google Places, avec les erreurs que l'app sait lire (code « not_configured » ou « quota » :
+    l'app masque alors la partie Google)."""
+    from . import google_places as gp
+    try:
+        return fn()
+    except gp.NotConfigured:
+        return Response({'error': 'Google Places n\'est pas configuré sur ce serveur', 'code': 'not_configured'},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    except gp.QuotaExceeded:
+        return Response({'error': 'Limite du jour atteinte pour Google Places', 'code': 'quota'},
+                        status=status.HTTP_503_SERVICE_UNAVAILABLE)
+    except gp.GoogleError as e:
+        return Response({'error': str(e), 'code': 'google'}, status=status.HTTP_502_BAD_GATEWAY)
+
+
+def _position(params, lat_key='lat', lng_key='lng'):
+    try:
+        lat, lng = float(params.get(lat_key)), float(params.get(lng_key))
+    except (TypeError, ValueError):
+        return None
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180) or math.isnan(lat) or math.isnan(lng):
+        return None
+    return lat, lng
+
+
+class GooglePadelPlacesView(APIView):
+    """Clubs de padel connus de Google autour d'un point : GET ?lat=&lng=&radius_km=(30 max)&q=&pages=(1 ou 2).
+    Rien n'est gardé (conditions de Google) ; l'app les affiche avec la mention « Google Maps »."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [GooglePlacesThrottle]
+
+    def get(self, request):
+        from . import google_places as gp
+        pos = _position(request.query_params)
+        if pos is None:
+            return Response({'error': 'Position manquante'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            radius = float(request.query_params.get('radius_km') or 15)
+            pages = int(request.query_params.get('pages') or 1)
+        except ValueError:
+            return Response({'error': 'Paramètres invalides'}, status=status.HTTP_400_BAD_REQUEST)
+        query = (request.query_params.get('q') or '').strip()[:80]
+
+        def run():
+            places = gp.search(pos[0], pos[1], radius_km=radius, query=query, pages=pages)
+            return Response({'source': 'Google Maps', 'places': places})
+        return _google_call(run)
+
+
+class GooglePlaceDetailsView(APIView):
+    """Fiche Google d'un club : GET /places/google/<place_id>/, ou GET /places/google/match/?name=&lat=&lng= pour le
+    club repéré ailleurs (OpenStreetMap, recensement…) à moins de 400 m."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [GooglePlacesThrottle]
+
+    def get(self, request, place_id=None):
+        from . import google_places as gp
+
+        def run():
+            pid = place_id
+            if pid is None:
+                pos = _position(request.query_params)
+                if pos is None:
+                    return Response({'error': 'Position manquante'}, status=status.HTTP_400_BAD_REQUEST)
+                pid = gp.match((request.query_params.get('name') or '')[:120], pos[0], pos[1])
+                if pid is None:
+                    return Response({'error': 'Club introuvable sur Google Maps'}, status=status.HTTP_404_NOT_FOUND)
+            elif not gp.PLACE_ID_RE.fullmatch(pid):
+                return Response({'error': 'Identifiant invalide'}, status=status.HTTP_400_BAD_REQUEST)
+            data = gp.details(pid)
+            if not data:
+                return Response({'error': 'Club introuvable sur Google Maps'}, status=status.HTTP_404_NOT_FOUND)
+            return Response({'source': 'Google Maps', 'place': data})
+        return _google_call(run)
+
+
+class GooglePlacePhotoView(APIView):
+    """Photo d'un club : GET ?name=places/…/photos/…&w=800 → redirection vers l'image chez Google (adresse temporaire,
+    sans la clé). L'app affiche le nom de l'auteur sous la photo."""
+    permission_classes = [IsAuthenticated]
+    throttle_classes = [GooglePhotoThrottle]
+
+    def get(self, request):
+        from django.http import HttpResponseRedirect
+        from . import google_places as gp
+        name = request.query_params.get('name') or ''
+        if not gp.PHOTO_RE.fullmatch(name):
+            return Response({'error': 'Photo invalide'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            width = int(request.query_params.get('w') or 800)
+        except ValueError:
+            width = 800
+
+        def run():
+            uri = gp.photo_uri(name, width)
+            if not uri:
+                return Response({'error': 'Photo indisponible'}, status=status.HTTP_404_NOT_FOUND)
+            resp = HttpResponseRedirect(uri)
+            resp['Cache-Control'] = 'private, max-age=3600'
+            return resp
+        return _google_call(run)

@@ -5,7 +5,7 @@ from .models import (
     Profile, Club, Court, Booking, Match, MatchParticipant, MatchMessage, MatchComment,
     Rating, CourtRating, Notification, DeviceToken, PlayerStats, CommunityPost, PostReply,
     CommunityGroup, FriendRequest, Friendship, PrivateMessage, BlockedUser, SavedClub,
-    EmailVerificationCode, AppVersion
+    EmailVerificationCode, AppVersion, ApiUsage, ClubBookingInfo
 )
 
 
@@ -208,3 +208,19 @@ class AppVersionAdmin(admin.ModelAdmin):
     list_filter = ['platform', 'force_update', 'is_active']
     search_fields = ['platform', 'min_version', 'latest_version', 'update_title', 'update_message']
     readonly_fields = ['created_at', 'updated_at']
+
+
+@admin.register(ApiUsage)
+class ApiUsageAdmin(admin.ModelAdmin):
+    """Appels facturés à Google Places par jour (plafond : variable GOOGLE_PLACES_DAILY_LIMIT)."""
+    list_display = ['service', 'day', 'count']
+    list_filter = ['service']
+    readonly_fields = ['service', 'day', 'count']
+
+
+@admin.register(ClubBookingInfo)
+class ClubBookingInfoAdmin(admin.ModelAdmin):
+    list_display = ('club_ref', 'method', 'system', 'url', 'phone', 'release_days', 'release_minutes', 'user', 'updated_at')
+    list_filter = ('method', 'system')
+    search_fields = ('club_ref', 'url', 'phone', 'user__username')
+    raw_id_fields = ('user',)

@@ -1030,3 +1030,350 @@ class AlertTests(TestCase):
         self.assertTrue(any(r['label'] == 'Backups' for r in alerts_data['rules']))
         self.assertFalse(client.get('/api/admin/dashboard/backups/').data['configured'])
         self.assertEqual(client.post('/api/admin/dashboard/backups/').status_code, 409)
+
+
+# --- Clubs OpenStreetMap -----------------------------------------------------------------------------------------------
+
+from datetime import datetime, timezone as dt_timezone
+
+from rest_framework.authtoken.models import Token
+
+OSM_PITCH = {'type': 'way', 'id': 1055573160, 'center': {'lat': 42.507958, 'lon': 1.527211},
+             'tags': {'leisure': 'pitch', 'sport': 'padel', 'name': 'Padel Andorra', 'addr:city': 'Andorra la Vella',
+                      'covered': 'yes'}}
+
+
+class ClubFromOSMTests(TestCase):
+    def setUp(self):
+        self.user = User.objects.create_user(username='osm', email='osm@example.com', password='pass12345')
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=self.user).key)
+
+    def post(self, **body):
+        return self.client.post('/api/clubs/from-osm/', body, format='json')
+
+    def test_login_required(self):
+        r = APIClient().post('/api/clubs/from-osm/', {'osm_id': 'way/1'}, format='json')
+        self.assertEqual(r.status_code, 401)  # l'app voit ainsi que la route existe (404 = serveur pas à jour)
+
+    def test_invalid_id(self):
+        self.assertEqual(self.post(osm_id='way/abc').status_code, 400)
+        self.assertEqual(self.post(osm_id='1055573160').status_code, 400)
+
+    @patch('app.opendata.run_query', return_value=[OSM_PITCH])
+    def test_create_then_reuse(self, run_query):
+        r = self.post(osm_id='way/1055573160', name='nom envoyé', latitude=0, longitude=0)
+        self.assertEqual(r.status_code, 201)
+        club = Club.objects.get(osm_id='way/1055573160')
+        self.assertEqual((club.name, club.city, club.source), ('Padel Andorra', 'Andorra la Vella', 'osm'))
+        self.assertEqual(float(club.latitude), 42.507958)  # position lue chez OSM, pas celle envoyée
+        self.assertEqual((float(club.price_min), float(club.price_max)), (0, 0))  # pas de prix inventé
+        self.assertEqual(r.json()['id'], club.id)
+        r = self.post(osm_id='way/1055573160')
+        self.assertEqual((r.status_code, r.json()['id']), (200, club.id))
+        self.assertEqual(run_query.call_count, 1)
+        self.assertEqual(Club.objects.filter(osm_id='way/1055573160').count(), 1)
+
+    @patch('app.opendata.run_query', return_value=[{**OSM_PITCH, 'tags': {'leisure': 'pitch', 'sport': 'tennis'}}])
+    def test_not_padel(self, _):
+        self.assertEqual(self.post(osm_id='way/1055573160').status_code, 404)
+        self.assertFalse(Club.objects.filter(osm_id='way/1055573160').exists())
+
+    @patch('app.opendata.run_query', side_effect=RuntimeError('Overpass indisponible'))
+    def test_osm_down_uses_app_data(self, _):
+        r = self.post(osm_id='node/42', name='Club du coin', latitude=48.85, longitude=2.35, city='Paris')
+        self.assertEqual(r.status_code, 201)
+        club = Club.objects.get(osm_id='node/42')
+        self.assertEqual((club.name, club.city, club.source), ('Club du coin', 'Paris', 'osm'))
+        self.assertEqual(self.post(osm_id='node/43').status_code, 502)
+        self.assertEqual(self.post(osm_id='node/44', latitude=95, longitude=2).status_code, 400)
+
+
+RES_RECORDS = [
+    {'inst_numero': 'I595080012', 'inst_nom': 'FOOTSAL RONCQ', 'inst_adresse': "2 bis Avenue de l'Europe", 'inst_cp': '59223',
+     'new_name': 'Roncq', 'equip_coordonnees': {'lat': 50.75, 'lon': 3.12}, 'equip_nature': 'Intérieur',
+     'inst_hs_bool': 'Non', 'equip_url': 'www.footsal.fr'},
+    {'inst_numero': 'I595080012', 'inst_nom': 'FOOTSAL RONCQ', 'inst_adresse': '', 'inst_cp': '59223', 'new_name': 'Roncq',
+     'equip_coordonnees': {'lat': 50.7502, 'lon': 3.1202}, 'equip_nature': 'Découvert', 'inst_hs_bool': 'Non', 'equip_url': None},
+    {'inst_numero': 'I000000001', 'inst_nom': 'Hors service', 'equip_coordonnees': {'lat': 48.0, 'lon': 2.0}, 'inst_hs_bool': 'Oui'},
+]
+
+
+def sirene_row(**kw):
+    row = {'siret': '12345678900021', 'company': 'COPAINS COMPANY', 'full_name': 'COPAINS COMPANY (ALL IN PADEL)',
+           'signs': [], 'address': '12 RUE DU SPORT 59000 LILLE', 'postcode': '59000', 'city': 'LILLE',
+           'lat': '50.63', 'lon': '3.06', 'open': True, 'naf': '93.11Z', 'legal': '5710', 'head_office': False}
+    row.update(kw)
+    return row
+
+
+class OpenDataFrClubsTests(TestCase):
+    """Clubs français absents d'OpenStreetMap : Recensement des équipements sportifs et répertoire Sirene."""
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='fr', email='fr@example.com', password='pass12345')
+        self.client = APIClient()
+        self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=self.user).key)
+
+    def post(self, **body):
+        return self.client.post('/api/clubs/from-osm/', body, format='json')
+
+    def test_res_group_and_merge(self):
+        from app import res_clubs
+        clubs = res_clubs.group(RES_RECORDS)
+        self.assertEqual([(c['id'], c['name'], c['courts'], c['website']) for c in clubs],
+                         [('res/I595080012', 'Footsal Roncq', 2, 'https://www.footsal.fr')])
+        self.assertIsNone(res_clubs.parse_id('res/I59"or 1=1'))
+        self.assertEqual(res_clubs.fetch_installation('I1" or "1"="1'), [])
+        osm_near = {'id': 'way/2', 'name': '', 'lat': 50.7505, 'lon': 3.1205, 'courts': 0}
+        merged, added, completed = res_clubs.merge([osm_near], clubs)
+        self.assertEqual((len(merged), added, completed, osm_near['name']), (1, 0, 1, 'Footsal Roncq'))
+
+    def test_res_add_for_match(self):
+        with patch('app.res_clubs.fetch_installation', return_value=RES_RECORDS[:2]) as fetch:
+            r = self.post(osm_id='res/I595080012', name='ignoré')
+            self.assertEqual(r.status_code, 201, r.content)
+            club = Club.objects.get(osm_id='res/I595080012')
+            self.assertEqual((club.source, club.name, club.city, float(club.price_min)), ('res', 'Footsal Roncq', 'Roncq', 0))
+            self.assertEqual(self.post(osm_id='res/I595080012').status_code, 200)
+            self.assertEqual(fetch.call_count, 1)
+        with patch('app.res_clubs.fetch_installation', return_value=[]):
+            self.assertEqual(self.post(osm_id='res/I999999999').status_code, 404)
+        with patch('app.res_clubs.fetch_installation', side_effect=OSError('injoignable')):
+            self.assertEqual(self.post(osm_id='res/I888888888', name='Padel', latitude=50.6, longitude=3.0).status_code, 201)
+            self.assertEqual(Club.objects.get(osm_id='res/I888888888').source, 'res')
+            self.assertEqual(self.post(osm_id='res/I777777777').status_code, 502)
+        self.assertEqual(self.post(osm_id='res/xyz').status_code, 400)
+
+    def test_sirene_venue_rules(self):
+        from app import sirene_clubs
+        self.assertTrue(sirene_clubs.is_venue(sirene_row()))
+        self.assertEqual(sirene_clubs.to_club(sirene_row())['name'], 'All In Padel')
+        self.assertFalse(sirene_clubs.is_venue(sirene_row(address='3 RUE DES LILAS APT 12 59000 LILLE')))
+        self.assertFalse(sirene_clubs.is_venue(sirene_row(legal='1000')))  # entrepreneur individuel
+        self.assertFalse(sirene_clubs.is_venue(sirene_row(head_office=True)))  # siège en ville
+        self.assertTrue(sirene_clubs.is_venue(sirene_row(head_office=True, address='ZA DU MOULIN 59000 LILLE')))
+        self.assertIsNone(sirene_clubs.fetch_establishment('1 or 1=1'))
+
+    def test_sirene_add_for_match(self):
+        with patch('app.sirene_clubs.fetch_establishment', return_value=sirene_row()) as fetch:
+            r = self.post(osm_id='sirene/12345678900021', name='ignoré')
+            self.assertEqual(r.status_code, 201, r.content)
+            club = Club.objects.get(osm_id='sirene/12345678900021')
+            self.assertEqual((club.source, club.name, club.city), ('sirene', 'All In Padel', 'Lille'))
+            self.assertEqual(self.post(osm_id='sirene/12345678900021').status_code, 200)
+            self.assertEqual(fetch.call_count, 1)
+        with patch('app.sirene_clubs.fetch_establishment', return_value=sirene_row(siret='22222222200022', head_office=True)):
+            self.assertEqual(self.post(osm_id='sirene/22222222200022').status_code, 404)
+        with patch('app.sirene_clubs.fetch_establishment', side_effect=OSError('injoignable')):
+            self.assertEqual(self.post(osm_id='sirene/33333333300033', latitude=50.6, longitude=3.0).status_code, 502)
+        self.assertEqual(self.post(osm_id='sirene/123').status_code, 400)
+
+
+class CleanClubsTests(TestCase):
+    """nettoyer_clubs : notes sans avis et prix par défaut retirés ; vraies valeurs et clubs gardés."""
+
+    def club(self, name, **extra):
+        return Club.objects.create(name=name, address='1 rue', city='Alger', postal_code='16000', latitude=36.75,
+                                   longitude=3.05, phone='0000000000', email='c@example.com', **extra)
+
+    def test_clean(self):
+        from decimal import Decimal
+        from io import StringIO
+        from django.core.management import call_command
+        from app.models import Court
+        fake = self.club('Note inventée', rating=Decimal('4.0'))
+        real = self.club('Vrais avis', rating=Decimal('4.5'), review_count=12)
+        placeholder = self.club('Sans terrain')
+        priced = self.club('Avec terrain')
+        Court.objects.create(club=priced, name='Court 1')
+        own_price = self.club('Prix saisi', price_min=Decimal('20'), price_max=Decimal('40'))
+
+        out = StringIO()
+        call_command('nettoyer_clubs', stdout=out)
+        self.assertIn('Aperçu seulement', out.getvalue())
+        fake.refresh_from_db()
+        self.assertEqual(fake.rating, Decimal('4.0'))
+
+        call_command('nettoyer_clubs', '--apply', stdout=StringIO())
+        for c in (fake, real, placeholder, priced, own_price):
+            c.refresh_from_db()
+        self.assertEqual(fake.rating, 0)
+        self.assertEqual(real.rating, Decimal('4.5'))
+        self.assertEqual((placeholder.price_min, placeholder.price_max), (0, 0))
+        self.assertEqual((priced.price_min, priced.price_max), (Decimal('25'), Decimal('60')))
+        self.assertEqual((own_price.price_min, own_price.price_max), (Decimal('20'), Decimal('40')))
+        self.assertEqual(Club.objects.count(), 5)
+
+
+class GooglePlacesTests(TestCase):
+    """Google Places : clé côté serveur, plafond par jour, filtres, erreurs lisibles par l'app (Google simulé)."""
+
+    SEARCH = {'places': [
+        {'id': 'ChIJpadel000001', 'displayName': {'text': '4Padel Lille'}, 'formattedAddress': '1 Rue X, 59000 Lille, France',
+         'addressComponents': [{'longText': 'Lille', 'types': ['locality']}, {'longText': '59000', 'types': ['postal_code']},
+                               {'longText': 'France', 'shortText': 'FR', 'types': ['country']}],
+         'location': {'latitude': 50.63, 'longitude': 3.06}, 'types': ['sports_complex'], 'businessStatus': 'OPERATIONAL'},
+        {'id': 'ChIJstore00001', 'displayName': {'text': 'Decathlon'}, 'primaryType': 'sporting_goods_store',
+         'location': {'latitude': 50.6, 'longitude': 3.0}},
+        {'id': 'ChIJclosed0001', 'displayName': {'text': 'Old Padel'}, 'businessStatus': 'CLOSED_PERMANENTLY',
+         'location': {'latitude': 50.6, 'longitude': 3.0}},
+        {'id': 'ChIJtennis0001', 'displayName': {'text': 'Tennis Club Roubaix'}, 'types': ['sports_club'],
+         'location': {'latitude': 50.69, 'longitude': 3.17}},
+        {'id': 'ChIJbakery0001', 'displayName': {'text': 'Boulangerie du Padel Shop'}, 'primaryType': 'store',
+         'location': {'latitude': 50.6, 'longitude': 3.0}},
+        {'id': 'ChIJpickle0001', 'displayName': {'text': 'Pickleball Pays de Gex'}, 'types': ['sports_club'],
+         'location': {'latitude': 46.27, 'longitude': 6.08}},
+        {'id': 'ChIJmixed00001', 'displayName': {'text': 'Tennis, badminton et padel de Vernier'}, 'types': ['sports_club'],
+         'location': {'latitude': 46.21, 'longitude': 6.08}},
+    ]}
+    DETAILS = {'id': 'ChIJpadel000001', 'displayName': {'text': '4Padel Lille'}, 'location': {'latitude': 50.63, 'longitude': 3.06},
+               'websiteUri': 'https://playtomic.io/4padel-lille/abc', 'nationalPhoneNumber': '03 20 00 00 00',
+               'rating': 4.6, 'userRatingCount': 213, 'currentOpeningHours': {'openNow': True},
+               'regularOpeningHours': {'weekdayDescriptions': ['lundi: 08:00–23:00']},
+               'photos': [{'name': 'places/ChIJpadel000001/photos/AbCdEfGhIjKl', 'widthPx': 1200, 'heightPx': 800,
+                           'authorAttributions': [{'displayName': 'Marie', 'uri': 'https://maps.google.com/maps/contrib/1'}]},
+                          {'name': '../../etc/passwd'}]}
+
+    def setUp(self):
+        self.user = User.objects.create_user(username='gplaces', email='gplaces@example.com', password='pass12345')
+        self.client = APIClient()
+        self.client.force_authenticate(self.user)
+
+    def env(self, **kw):
+        from unittest import mock
+        values = {'GOOGLE_PLACES_API_KEY': 'k', 'GOOGLE_PLACES_DAILY_LIMIT': '2000', **kw}
+        return mock.patch.dict('os.environ', values)
+
+    def test_not_configured_and_login(self):
+        from unittest import mock
+        with mock.patch.dict('os.environ', {'GOOGLE_PLACES_API_KEY': ''}):
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
+        self.assertEqual((r.status_code, r.json()['code']), (503, 'not_configured'))
+        self.assertEqual(APIClient().get('/api/places/google/', {'lat': 50.63, 'lng': 3.06}).status_code, 401)
+        self.assertEqual(self.client.get('/api/places/google/', {'lat': 'x', 'lng': 3}).status_code, 400)
+
+    def test_search_filters_and_counts(self):
+        from unittest import mock
+        from app.models import ApiUsage
+        with self.env(), mock.patch('app.google_places._request', return_value=self.SEARCH) as req:
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06, 'radius_km': 500})
+        self.assertEqual(r.status_code, 200, r.content)
+        places = r.json()['places']
+        # Pas le magasin, ni le club fermé, ni le pickleball ; le club de tennis reste (souvent avec du padel).
+        self.assertEqual([p['id'] for p in places], ['ChIJpadel000001', 'ChIJtennis0001', 'ChIJmixed00001'])
+        self.assertEqual((places[0]['city'], places[0]['postcode'], places[0]['country']), ('Lille', '59000', 'FR'))
+        method, path, fields, body = req.call_args.args
+        self.assertEqual((method, path, body['textQuery']), ('POST', 'places:searchText', 'padel'))
+        self.assertNotIn('rating', fields)  # recherche facturée au tarif « Pro », pas « Enterprise »
+        rect = body['locationRestriction']['rectangle']
+        self.assertAlmostEqual(rect['high']['latitude'] - rect['low']['latitude'], 2 * 30 / 111.0, places=3)  # 30 km au plus
+        self.assertEqual(ApiUsage.objects.get(service='google_places').count, 1)
+
+    def test_daily_limit(self):
+        from unittest import mock
+        with self.env(GOOGLE_PLACES_DAILY_LIMIT='2'), mock.patch('app.google_places._request', return_value={'places': []}):
+            codes = [self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06}).status_code for _ in range(3)]
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
+        self.assertEqual(codes, [200, 200, 503])
+        self.assertEqual(r.json()['code'], 'quota')
+
+    def test_details_match_and_photo(self):
+        from unittest import mock
+        with self.env(), mock.patch('app.google_places._request', return_value=self.DETAILS):
+            r = self.client.get('/api/places/google/ChIJpadel000001/')
+        self.assertEqual(r.status_code, 200, r.content)
+        p = r.json()['place']
+        self.assertEqual((p['rating'], p['rating_count'], p['open_now'], p['phone']), (4.6, 213, True, '03 20 00 00 00'))
+        self.assertEqual(p['booking'], {'provider': 'playtomic', 'url': 'https://playtomic.io/4padel-lille/abc'})
+        self.assertEqual([ph['name'] for ph in p['photos']], ['places/ChIJpadel000001/photos/AbCdEfGhIjKl'])
+        self.assertEqual(p['photos'][0]['attributions'][0]['name'], 'Marie')
+        self.assertEqual(self.client.get('/api/places/google/bad%20id/').status_code, 400)
+
+        calls = []
+
+        def fake(method, path, fields=None, body=None, params=None):
+            calls.append((path, fields))
+            return {'places': [{'id': 'ChIJpadel000001'}]} if path == 'places:searchText' else self.DETAILS
+        with self.env(), mock.patch('app.google_places._request', side_effect=fake):
+            r = self.client.get('/api/places/google/match/', {'name': 'Padel Horizon', 'lat': 50.63, 'lng': 3.06})
+        self.assertEqual((r.status_code, r.json()['place']['id']), (200, 'ChIJpadel000001'))
+        self.assertEqual(calls[0], ('places:searchText', 'places.id'))  # recherche « IDs only » : gratuite
+        with self.env(), mock.patch('app.google_places._request', return_value={}):
+            self.assertEqual(self.client.get('/api/places/google/match/', {'name': 'X', 'lat': 50.6, 'lng': 3.0}).status_code, 404)
+
+        with self.env(), mock.patch('app.google_places._request', return_value={'photoUri': 'https://lh3.googleusercontent.com/p/xyz'}):
+            r = self.client.get('/api/places/google/photo/', {'name': 'places/ChIJpadel000001/photos/AbCdEfGhIjKl', 'w': 600})
+        self.assertEqual((r.status_code, r['Location']), (302, 'https://lh3.googleusercontent.com/p/xyz'))
+        self.assertEqual(self.client.get('/api/places/google/photo/', {'name': 'https://evil.example/x'}).status_code, 400)
+
+    def test_google_error_is_not_leaked(self):
+        import io
+        import urllib.error
+        from unittest import mock
+        err = urllib.error.HTTPError('u', 403, 'forbidden', {}, io.BytesIO(b'{"error": "API key AIzaSECRET invalid"}'))
+        with self.env(), mock.patch('urllib.request.urlopen', side_effect=err):
+            r = self.client.get('/api/places/google/', {'lat': 50.63, 'lng': 3.06})
+        self.assertEqual(r.status_code, 502)
+        self.assertNotIn('AIza', r.content.decode())
+
+
+class ClubBookingInfoTests(TestCase):
+    """« Comment réserver ici ? » : réponses des joueurs, regroupées, la plus confirmée d'abord."""
+
+    PT = 'https://playtomic.io/padel-gex/0b7d8c5e-1234-4abc-9def-0123456789ab?utm=share'
+
+    def setUp(self):
+        self.a, self.b, self.c = (User.objects.create_user(username=n, email=f'{n}@example.com', password='pass12345')
+                                  for n in ('resa_a', 'resa_b', 'resa_c'))
+        self.client = APIClient()
+
+    def post(self, user, **data):
+        self.client.force_authenticate(user)
+        return self.client.post('/api/clubs/booking-info/', {'ref': 'way/123', **data}, format='json')
+
+    def test_validation(self):
+        self.assertEqual(APIClient().get('/api/clubs/booking-info/', {'ref': 'way/123'}).status_code, 401)
+        cases = [
+            ({'ref': 'nimporte quoi', 'method': 'phone', 'phone': '0450000000'}, 'Club inconnu.'),
+            ({'method': 'fax'}, 'Choisis comment on réserve ce club.'),
+            ({'method': 'playtomic', 'url': 'https://playtomic.com/clubs/padel-gex'}, 'Lien Playtomic incomplet'),
+            ({'method': 'anybuddy', 'url': 'https://www.doinsport.club/x'}, 'Ce n\'est pas un lien Anybuddy.'),
+            ({'method': 'site', 'url': 'javascript:alert(1)'}, 'Adresse du site invalide.'),
+            ({'method': 'phone', 'phone': '12'}, 'Numéro de téléphone invalide.'),
+            ({'method': 'members', 'release_days': 90, 'release_minutes': 0}, 'Ouverture des réservations invalide.'),
+        ]
+        for data, error in cases:
+            self.client.force_authenticate(self.a)
+            r = self.client.post('/api/clubs/booking-info/', {'ref': 'way/123', **data}, format='json')
+            self.assertEqual(r.status_code, 400, data)
+            self.assertIn(error, r.json()['error'])
+
+    def test_votes_links_and_release(self):
+        from app.models import ClubBookingInfo
+        # Un lien Playtomic donné comme « site » est reconnu comme Playtomic.
+        r = self.post(self.a, method='site', url=self.PT, release_days=7, release_minutes=0)
+        self.assertEqual(r.status_code, 201, r.content)
+        self.post(self.b, method='playtomic', url='playtomic.io/padel-gex/0b7d8c5e-1234-4abc-9def-0123456789ab')
+        self.post(self.c, method='site', url='https://padel-gex.doinsport.club/reservation')
+        r = self.client.get('/api/clubs/booking-info/', {'ref': 'way/123'})
+        answers = r.json()['answers']
+        self.assertEqual([(x['method'], x['votes']) for x in answers], [('playtomic', 2), ('site', 1)])
+        self.assertEqual((answers[0]['release_days'], answers[0]['release_minutes']), (7, 0))
+        self.assertEqual(answers[1]['system'], 'Doinsport')
+        self.assertTrue(answers[1]['mine'])  # dernier connecté : resa_c
+        # Une seule réponse par joueur : la nouvelle remplace l'ancienne.
+        self.post(self.c, method='phone', phone='04 50 00 00 00')
+        self.assertEqual(ClubBookingInfo.objects.filter(club_ref='way/123').count(), 3)
+        # Plusieurs clubs d'un coup (onglets de la carte).
+        self.client.force_authenticate(self.a)
+        self.client.post('/api/clubs/booking-info/', {'ref': 'google/ChIJabcdefghij', 'method': 'anybuddy',
+                                                      'url': 'https://www.anybuddyapp.com/fr/club/padel-gex'}, format='json')
+        r = self.client.get('/api/clubs/booking-info/bulk/', {'refs': 'way/123,google/ChIJabcdefghij,way/999,bad ref'})
+        clubs = r.json()['clubs']
+        self.assertEqual(set(clubs), {'way/123', 'google/ChIJabcdefghij'})
+        self.assertEqual((clubs['way/123']['method'], clubs['way/123']['votes']), ('playtomic', 2))
+        self.assertEqual(clubs['google/ChIJabcdefghij']['method'], 'anybuddy')
+        # Retirer sa réponse.
+        r = self.client.delete('/api/clubs/booking-info/?ref=google/ChIJabcdefghij')
+        self.assertEqual(r.json()['answers'], [])
