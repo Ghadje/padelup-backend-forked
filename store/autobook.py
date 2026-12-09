@@ -143,7 +143,7 @@ class AutoBookingUseView(APIView):
             subscribed = active_subscription(user) is not None
             free_left = settings.AUTOBOOK_FREE - AutoBookingUse.objects.filter(user=user, free=True).count()
             if not subscribed and free_left <= 0:
-                return Response({**state(user), 'error': 'Tes réservations auto offertes sont utilisées : abonne-toi à '
+                return Response({**state(user), 'error': 'Vos réservations auto offertes sont utilisées : abonnez-vous à '
                                  'PadelUp+ pour continuer.'}, status=status.HTTP_402_PAYMENT_REQUIRED)
             try:
                 AutoBookingUse.objects.create(

@@ -75,20 +75,20 @@ def clean(data):
     Un lien Playtomic ou Anybuddy donné comme « site » est reconnu (la réservation auto s'en sert)."""
     method = str(data.get('method') or '').strip()
     if method not in METHODS:
-        raise Invalid('Choisis comment on réserve ce club.')
+        raise Invalid('Choisissez comment on réserve ce club.')
     url, phone = str(data.get('url') or '').strip(), str(data.get('phone') or '').strip()
     out = {'method': method, 'url': '', 'phone': '', 'system': ''}
     if method in ('playtomic', 'anybuddy', 'site'):
         if not url:
-            raise Invalid('Colle le lien de réservation du club.')
+            raise Invalid('Collez le lien de réservation du club.')
         url = _https(url)
         if PLAYTOMIC_RE.search(url):
             method = 'playtomic'
         elif ANYBUDDY_RE.search(url):
             method = 'anybuddy'
         elif method == 'playtomic' and 'playtomic.' in url.lower():
-            raise Invalid('Lien Playtomic incomplet : dans l\'app Playtomic, ouvre le club, touche « Partager » et '
-                          'colle le lien.')
+            raise Invalid('Lien Playtomic incomplet : dans l\'app Playtomic, ouvrez le club, touchez « Partager » et '
+                          'collez le lien.')
         elif method in ('playtomic', 'anybuddy'):
             raise Invalid(f'Ce n\'est pas un lien {"Playtomic" if method == "playtomic" else "Anybuddy"}.')
         out.update(method=method, url=url, system=system_of(url) if method == 'site' else '')

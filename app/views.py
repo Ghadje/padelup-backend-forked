@@ -3852,7 +3852,7 @@ class ClubFromOSMView(APIView):
             try:
                 lat, lon = float(request.data.get('latitude')), float(request.data.get('longitude'))
             except (TypeError, ValueError):
-                return Response({'error': 'OpenStreetMap est indisponible, réessaie dans un instant'},
+                return Response({'error': 'OpenStreetMap est indisponible, réessayez dans un instant'},
                                 status=status.HTTP_502_BAD_GATEWAY)
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
@@ -3887,7 +3887,7 @@ class ClubFromOSMView(APIView):
             try:
                 lat, lon = float(request.data.get('latitude')), float(request.data.get('longitude'))
             except (TypeError, ValueError):
-                return Response({'error': 'Le recensement des équipements sportifs est indisponible, réessaie dans un instant'},
+                return Response({'error': 'Le recensement des équipements sportifs est indisponible, réessayez dans un instant'},
                                 status=status.HTTP_502_BAD_GATEWAY)
             if not (-90 <= lat <= 90 and -180 <= lon <= 180):
                 return Response({'error': 'Position invalide'}, status=status.HTTP_400_BAD_REQUEST)
@@ -3916,7 +3916,7 @@ class ClubFromOSMView(APIView):
         try:
             row = sirene_clubs.fetch_establishment(sirene_clubs.parse_id(ident))
         except Exception:
-            return Response({'error': 'Le répertoire Sirene est indisponible, réessaie dans un instant'},
+            return Response({'error': 'Le répertoire Sirene est indisponible, réessayez dans un instant'},
                             status=status.HTTP_502_BAD_GATEWAY)
         if not row or not sirene_clubs.is_venue(row):
             return Response({'error': "Cet établissement n'est pas un centre de padel en activité"},

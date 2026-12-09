@@ -1336,7 +1336,7 @@ class ClubBookingInfoTests(TestCase):
         self.assertEqual(APIClient().get('/api/clubs/booking-info/', {'ref': 'way/123'}).status_code, 401)
         cases = [
             ({'ref': 'nimporte quoi', 'method': 'phone', 'phone': '0450000000'}, 'Club inconnu.'),
-            ({'method': 'fax'}, 'Choisis comment on réserve ce club.'),
+            ({'method': 'fax'}, 'Choisissez comment on réserve ce club.'),
             ({'method': 'playtomic', 'url': 'https://playtomic.com/clubs/padel-gex'}, 'Lien Playtomic incomplet'),
             ({'method': 'anybuddy', 'url': 'https://www.doinsport.club/x'}, 'Ce n\'est pas un lien Anybuddy.'),
             ({'method': 'site', 'url': 'javascript:alert(1)'}, 'Adresse du site invalide.'),
