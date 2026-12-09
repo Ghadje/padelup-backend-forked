@@ -5,9 +5,9 @@ from .models import AutoBookingUse, StoreSubscription
 
 @admin.register(StoreSubscription)
 class StoreSubscriptionAdmin(admin.ModelAdmin):
-    list_display = ('user', 'product_id', 'environment', 'expires_at', 'revoked_at', 'updated_at')
-    list_filter = ('product_id', 'environment')
-    search_fields = ('user__username', 'original_transaction_id')
+    list_display = ('user', 'store', 'product_id', 'environment', 'expires_at', 'revoked_at', 'updated_at')
+    list_filter = ('store', 'product_id', 'environment')
+    search_fields = ('user__username', 'original_transaction_id', 'purchase_token')
     readonly_fields = [f.name for f in StoreSubscription._meta.fields]
 
 

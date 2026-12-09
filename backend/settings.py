@@ -271,9 +271,19 @@ for _pair in os.environ.get('APPLE_APP_IDS', '').split(','):
             APPLE_APP_IDS[_bundle.strip()] = int(_app_id.strip())
 APPLE_ALLOW_SANDBOX = os.environ.get('APPLE_ALLOW_SANDBOX', 'True').lower() == 'true'
 APPLE_ONLINE_CHECKS = os.environ.get('APPLE_ONLINE_CHECKS', 'False').lower() == 'true'
-# Produits d'abonnement de chaque app (« bundle=mensuel|annuel », séparés par des virgules) et réservations auto offertes.
+# PadelUp+ sur Android : achats Google Play relus chez Google (API Google Play Developer) avec un compte de service
+# invité dans la Play Console. GOOGLE_PLAY_PACKAGES : apps Android qui vendent l'abonnement ; GOOGLE_PLAY_SERVICE_ACCOUNT_JSON :
+# la clé JSON du compte de service, en entier ; GOOGLE_PLAY_RTDN_TOKEN : secret de l'adresse des notifications Google Play.
+GOOGLE_PLAY_PACKAGES = [p.strip() for p in os.environ.get('GOOGLE_PLAY_PACKAGES', 'com.padelup.padel_up').split(',') if p.strip()]
+GOOGLE_PLAY_SERVICE_ACCOUNT_JSON = os.environ.get('GOOGLE_PLAY_SERVICE_ACCOUNT_JSON', '')
+GOOGLE_PLAY_RTDN_TOKEN = os.environ.get('GOOGLE_PLAY_RTDN_TOKEN', '')
+# Produits d'abonnement de chaque app, iPhone (bundle) ou Android (package) : « app=mensuel|annuel », séparés par des
+# virgules. Les mêmes identifiants sont créés dans App Store Connect et dans la Play Console. Et réservations auto offertes.
 AUTOBOOK_PRODUCTS = {}
-for _pair in os.environ.get('AUTOBOOK_PRODUCTS', 'com.padelup.padelup-new=padelup.plus.mensuel|padelup.plus.annuel').split(','):
+for _pair in os.environ.get(
+        'AUTOBOOK_PRODUCTS',
+        'com.padelup.padelup-new=padelup.plus.mensuel|padelup.plus.annuel,'
+        'com.padelup.padel_up=padelup.plus.mensuel|padelup.plus.annuel').split(','):
     if '=' in _pair:
         _bundle, _ids = _pair.split('=', 1)
         AUTOBOOK_PRODUCTS[_bundle.strip()] = [p.strip() for p in _ids.split('|') if p.strip()]
