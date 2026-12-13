@@ -1,11 +1,18 @@
-"""PadelUp+ : la réservation auto est payante (abonnement App Store, au mois ou à l'année) ; les AUTOBOOK_FREE
-premières réservations auto sont offertes. Tout le reste de l'app reste gratuit (créneaux libres, réservation
-assistée, « Comment réserver ici ? »).
+"""PadelUp+ : la réservation auto est payante (abonnement App Store ou Google Play, au mois ou à l'année) ; les
+AUTOBOOK_FREE premières réservations auto sont offertes. Tout le reste de l'app reste gratuit (créneaux libres,
+réservation assistée, « Comment réserver ici ? »).
 
-L'app envoie la transaction signée par Apple (StoreKit 2) ; le serveur la vérifie (store/apple.py) et garde la date
-de fin. Les renouvellements, expirations et remboursements arrivent aussi par les notifications serveur d'Apple
-(App Store Server Notifications V2, à régler dans App Store Connect vers /api/store/apple/notifications/).
+iPhone : l'app envoie la transaction signée par Apple (StoreKit 2) ; le serveur la vérifie (store/apple.py). Les
+renouvellements, expirations et remboursements arrivent aussi par les notifications serveur d'Apple (App Store Server
+Notifications V2, à régler dans App Store Connect vers /api/store/apple/notifications/).
+
+Android : l'app envoie le jeton d'achat Google Play ; le serveur relit l'abonnement chez Google et confirme l'achat
+(store/google.py). Les renouvellements et remboursements arrivent par les notifications Google Play (Pub/Sub, à régler
+vers /api/store/google/notifications/?token=<GOOGLE_PLAY_RTDN_TOKEN>).
+
+Un abonnement appartient au compte PadelUp : acheté sur iPhone, il vaut aussi sur Android, et inversement.
 """
+import hmac
 from datetime import datetime, timezone as dt_timezone
 
 from django.conf import settings
@@ -17,7 +24,7 @@ from rest_framework.permissions import AllowAny, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
-from . import apple
+from . import apple, google
 from .models import AutoBookingUse, StoreSubscription
 
 
@@ -58,8 +65,9 @@ def state(user, bundle_id=None):
 
 
 def apply_transaction(tx, user=None):
-    """Enregistre (ou met à jour) l'abonnement d'une transaction vérifiée. Sans `user` (notification d'Apple), seul un
-    abonnement déjà connu est mis à jour. Renvoie l'abonnement, ou lève apple.PurchaseError."""
+    """Enregistre (ou met à jour) l'abonnement d'une transaction vérifiée (Apple, ou Google : tx['store']). Sans `user`
+    (notification d'Apple ou de Google), seul un abonnement déjà connu est mis à jour. Renvoie l'abonnement, ou lève
+    apple.PurchaseError."""
     if tx.get('productId') not in products_for(tx.get('bundleId')):
         raise apple.PurchaseError("Cet achat n'est pas l'abonnement PadelUp+.")
     original = str(tx.get('originalTransactionId') or tx.get('transactionId') or '')
@@ -69,22 +77,34 @@ def apply_transaction(tx, user=None):
         token = tx.get('appAccountToken')
         if token and str(token).lower() != str(apple.account_token(user)).lower():
             raise apple.PurchaseError('Cet abonnement a été acheté avec un autre compte PadelUp.')
+    from_google = tx.get('store') == 'google'
+    purchase_token = str(tx.get('purchaseToken') or '')
     expires = _ms(tx.get('expiresDate'))
     revoked = _ms(tx.get('revocationDate'))
     with transaction.atomic():
-        sub = StoreSubscription.objects.select_for_update().filter(original_transaction_id=original).first()
+        subs = StoreSubscription.objects.select_for_update()
+        sub = subs.filter(original_transaction_id=original).first()
+        if sub is None and from_google and purchase_token:
+            sub = subs.filter(store='google', purchase_token=purchase_token).first()
         if sub is None:
             if user is None:
                 return None
             sub = StoreSubscription(user=user, original_transaction_id=original)
         elif user is not None and sub.user_id != user.id:
             raise apple.PurchaseError('Cet abonnement est déjà lié à un autre compte PadelUp.')
+        sub.store = 'google' if from_google else 'apple'
+        if purchase_token:
+            sub.purchase_token = purchase_token
         sub.product_id = tx['productId']
         sub.bundle_id = tx.get('bundleId') or ''
         sub.environment = tx.get('environment') or ''
         sub.last_transaction_id = str(tx.get('transactionId') or '')
-        # Une transaction plus ancienne (renvoyée en retard) ne raccourcit pas l'abonnement.
-        if expires and (sub.expires_at is None or expires > sub.expires_at or revoked):
+        if from_google:
+            # Google : l'état vient d'être relu chez Google, il fait foi (jamais une transaction en retard).
+            if expires:
+                sub.expires_at = expires
+        # Apple : une transaction plus ancienne (renvoyée en retard) ne raccourcit pas l'abonnement.
+        elif expires and (sub.expires_at is None or expires > sub.expires_at or revoked):
             sub.expires_at = expires
         sub.revoked_at = revoked
         sub.save()
@@ -100,15 +120,20 @@ class AutoBookingAccessView(APIView):
 
 
 class AutoBookingSubscriptionView(APIView):
-    """POST {"signed_transactions": ["<JWS StoreKit 2>", …], "bundle": "…"} : achat, restauration ou renouvellement vu
-    par l'app. Chaque transaction est vérifiée ; les autres produits sont ignorés."""
+    """POST : achat, restauration ou renouvellement vu par l'app. Chaque achat est vérifié ; les autres produits sont
+    ignorés.
+    - iPhone : {"signed_transactions": ["<JWS StoreKit 2>", …], "bundle": "<bundle>"} ;
+    - Android : {"purchase_tokens": ["<jeton Google Play>", …], "bundle": "<package>"} : relu chez Google, puis confirmé."""
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
         items = request.data.get('signed_transactions')
         if items is None and request.data.get('signed_transaction'):
             items = [request.data.get('signed_transaction')]
-        if not isinstance(items, list) or not items:
+        tokens = request.data.get('purchase_tokens')
+        items = items if isinstance(items, list) else []
+        tokens = tokens if isinstance(tokens, list) else []
+        if not items and not tokens:
             return Response({'error': 'Aucun achat à vérifier.'}, status=status.HTTP_400_BAD_REQUEST)
         errors = []
         for jws in items[:20]:
@@ -116,6 +141,17 @@ class AutoBookingSubscriptionView(APIView):
                 tx = apple.verify_signed_transaction(jws)
                 if tx.get('productId') in all_products():
                     apply_transaction(tx, request.user)
+            except apple.PurchaseError as e:
+                errors.append(str(e))
+        package = request.data.get('bundle')
+        for token in tokens[:20]:
+            try:
+                tx = google.fetch_subscription(package, token)
+                if tx.get('productId') in all_products():
+                    apply_transaction(tx, request.user)
+                    # Confirmé seulement une fois payé (pas pendant un paiement en attente) et lié à ce compte.
+                    if not tx.get('acknowledged') and tx.get('expiresDate'):
+                        google.acknowledge(package, tx['productId'], token)
             except apple.PurchaseError as e:
                 errors.append(str(e))
         body = state(request.user, request.data.get('bundle'))
@@ -173,3 +209,36 @@ class AppleNotificationsView(APIView):
             except apple.PurchaseError:
                 pass
         return Response({'ok': True, 'type': kind, 'subtype': subtype})
+
+
+class GoogleNotificationsView(APIView):
+    """Notifications Google Play (RTDN, poussées par Pub/Sub) : renouvellement, résiliation, remboursement d'un
+    abonnement PadelUp+. Ouverte sans connexion, protégée par le secret ?token= (GOOGLE_PLAY_RTDN_TOKEN). Le contenu
+    n'est jamais cru : l'abonnement est relu chez Google. Réponse 503 si Google ne répond pas (Pub/Sub renvoie plus tard)."""
+    permission_classes = [AllowAny]
+    authentication_classes = []
+
+    def post(self, request):
+        secret = getattr(settings, 'GOOGLE_PLAY_RTDN_TOKEN', '')
+        if secret and not hmac.compare_digest(str(request.query_params.get('token') or ''), secret):
+            return Response({'error': 'Notification refusée.'}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            package, token, kind, what = google.parse_notification(request.data)
+        except apple.PurchaseError as e:
+            return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        if what == 'voided' and token:
+            # Achat remboursé ou annulé par Google : l'accès s'arrête tout de suite.
+            StoreSubscription.objects.filter(store='google', purchase_token=token, revoked_at__isnull=True).update(
+                revoked_at=timezone.now())
+        elif what == 'subscription' and token:
+            try:
+                tx = google.fetch_subscription(package, token)
+                if tx.get('productId') in all_products():
+                    if kind == google.SUBSCRIPTION_REVOKED:
+                        tx = {**tx, 'revocationDate': int(timezone.now().timestamp() * 1000)}
+                    apply_transaction(tx)
+            except google.GoogleUnavailable as e:
+                return Response({'error': str(e)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+            except apple.PurchaseError:
+                pass
+        return Response({'ok': True, 'type': what, 'notification': kind})

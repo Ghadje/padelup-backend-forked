@@ -3,13 +3,18 @@ from django.db import models
 
 
 class StoreSubscription(models.Model):
-    """Abonnement PadelUp+ (réservation auto) acheté sur l'App Store, vérifié par le serveur.
+    """Abonnement PadelUp+ (réservation auto) acheté sur l'App Store ou sur Google Play, vérifié par le serveur.
 
-    Un abonnement Apple (identifiant d'origine) appartient à un seul compte PadelUp. La date de fin suit les
-    renouvellements (envoyés par l'app ou par les notifications serveur d'Apple)."""
+    Un abonnement (identifiant d'origine Apple, ou commande Google Play « google:GPA.… ») appartient à un seul compte
+    PadelUp. La date de fin suit les renouvellements (envoyés par l'app ou par les notifications d'Apple et de Google)."""
+    STORES = [('apple', 'App Store'), ('google', 'Google Play')]
+
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='store_subscriptions')
+    store = models.CharField(max_length=10, choices=STORES, default='apple')
     product_id = models.CharField(max_length=200)
     original_transaction_id = models.CharField(max_length=100, unique=True)
+    # Google Play : jeton d'achat (le même à chaque renouvellement), pour relire l'abonnement et suivre les notifications.
+    purchase_token = models.CharField(max_length=512, blank=True, db_index=True)
     last_transaction_id = models.CharField(max_length=100, blank=True)
     bundle_id = models.CharField(max_length=200, blank=True)
     environment = models.CharField(max_length=20, blank=True)
