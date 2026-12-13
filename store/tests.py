@@ -313,3 +313,53 @@ class GooglePlayParsingTests(TestCase):
             session.post.return_value = mock.Mock(status_code=204)
             self.assertTrue(google.acknowledge(ANDROID, 'padelup.plus.mensuel', TOKEN))
             self.assertIn(':acknowledge', session.post.call_args[0][0])
+
+
+@override_settings(AUTOBOOK_FREE=3)
+class PlusDashboardTests(TestCase):
+    URL = '/api/store/admin/plus/'
+
+    def setUp(self):
+        self.admin = make_user('chef')
+        self.admin.is_staff = True
+        self.admin.save()
+        now = timezone.now()
+        alice, bob, carl = make_user('alice'), make_user('bob'), make_user('carl')
+        StoreSubscription.objects.create(user=alice, store='google', product_id='padelup.plus.mensuel',
+                                         original_transaction_id='google:GPA.1', environment='Production',
+                                         expires_at=now + timedelta(days=20))
+        StoreSubscription.objects.create(user=bob, store='apple', product_id='padelup.plus.annuel',
+                                         original_transaction_id='2000000001', environment='Production',
+                                         expires_at=now - timedelta(days=1))
+        StoreSubscription.objects.create(user=carl, store='apple', product_id='padelup.plus.mensuel',
+                                         original_transaction_id='2000000002', environment='Production',
+                                         expires_at=now + timedelta(days=5), revoked_at=now)
+        # Achat de test Google Play : visible, mais hors des chiffres.
+        StoreSubscription.objects.create(user=self.admin, store='google', product_id='padelup.plus.mensuel',
+                                         original_transaction_id='google:GPA.2', environment='Test',
+                                         expires_at=now + timedelta(minutes=5))
+        AutoBookingUse.objects.create(user=alice, key='r1', club_name='Club A', provider='playtomic', free=True)
+        AutoBookingUse.objects.create(user=alice, key='r2', club_name='Club A', provider='playtomic', free=False)
+
+    def test_admins_only(self):
+        api = APIClient()
+        self.assertEqual(api.get(self.URL).status_code, 401)
+        api.force_authenticate(make_user('joueur'))
+        self.assertEqual(api.get(self.URL).status_code, 403)
+
+    def test_summary_and_rows(self):
+        api = APIClient()
+        api.force_authenticate(self.admin)
+        r = api.get(self.URL)
+        self.assertEqual(r.status_code, 200)
+        s = r.data['summary']
+        self.assertEqual((s['active'], s['active_google'], s['active_apple'], s['active_monthly']), (1, 1, 0, 1))
+        self.assertEqual((s['subscribers_ever'], s['test_active'], s['free_per_player']), (3, 1, 3))
+        self.assertEqual((s['uses_total'], s['uses_free'], s['uses_paid'], s['uses_players']), (2, 1, 1, 1))
+        by_user = {row['player']['username']: row for row in r.data['subscriptions']}
+        self.assertEqual(by_user['alice']['status'], 'active')
+        self.assertEqual(by_user['bob']['status'], 'expired')
+        self.assertEqual(by_user['bob']['plan'], 'yearly')
+        self.assertEqual(by_user['carl']['status'], 'revoked')
+        self.assertTrue(by_user['chef']['is_test'])
+        self.assertEqual(len(r.data['recent_uses']), 2)
