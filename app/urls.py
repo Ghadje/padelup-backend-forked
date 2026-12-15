@@ -6,6 +6,11 @@ from .dashboard_analytics import (
     DashboardBackupsView, DashboardMonitoringView, DashboardSystemView,
 )
 from .booking_info import ClubBookingInfoBulkView, ClubBookingInfoView
+from .club_space import (
+    BookingCancelView, BookingRefundView, ClubAccountDetailView, ClubAccountInviteView, ClubAccountListView,
+    ClubSlotsView, DashboardPasswordResetView, ScheduleExceptionDetailView, ScheduleExceptionListView,
+    SetPasswordView,
+)
 from .views import (
     # Authentication
     RegisterView,
@@ -110,6 +115,8 @@ urlpatterns = [
     path('auth/password-reset/confirm/', PasswordResetConfirmView.as_view(), name='password_reset_confirm'),
     path('auth/change-password/', ChangePasswordView.as_view(), name='change_password'),
     path('auth/profile-setup/', ProfileSetupView.as_view(), name='profile_setup'),
+    path('auth/set-password/', SetPasswordView.as_view(), name='set_password'),
+    path('auth/dashboard-password-reset/', DashboardPasswordResetView.as_view(), name='dashboard_password_reset'),
 
     # ============================================================================
     # USER PROFILE ENDPOINTS
@@ -134,6 +141,9 @@ urlpatterns = [
     # COURT ENDPOINTS
     # ============================================================================
     path('clubs/<int:club_id>/courts/', CourtListView.as_view(), name='court_list'),
+    path('clubs/<int:club_id>/slots/', ClubSlotsView.as_view(), name='club_slots'),
+    path('clubs/<int:club_id>/schedule-exceptions/', ScheduleExceptionListView.as_view(), name='schedule_exceptions'),
+    path('schedule-exceptions/<int:exception_id>/', ScheduleExceptionDetailView.as_view(), name='schedule_exception_detail'),
     path('courts/<int:court_id>/', CourtDetailView.as_view(), name='court_detail'),
 
     # ============================================================================
@@ -141,6 +151,8 @@ urlpatterns = [
     # ============================================================================
     path('bookings/', BookingListView.as_view(), name='booking_list'),
     path('bookings/<int:booking_id>/', BookingDetailView.as_view(), name='booking_detail'),
+    path('bookings/<int:booking_id>/cancel/', BookingCancelView.as_view(), name='booking_cancel'),
+    path('bookings/<int:booking_id>/refunds/', BookingRefundView.as_view(), name='booking_refunds'),
 
     # ============================================================================
     # MATCH ENDPOINTS
@@ -157,6 +169,9 @@ urlpatterns = [
     path('admin/comments/', AdminCommentModerationView.as_view(), name='admin_comment_moderation'),
     path('admin/comments/<int:comment_id>/', AdminCommentDetailView.as_view(), name='admin_comment_detail'),
     path('admin/bulk-delete/', AdminBulkDeleteView.as_view(), name='admin_bulk_delete'),
+    path('admin/club-accounts/', ClubAccountListView.as_view(), name='club_accounts'),
+    path('admin/club-accounts/<int:user_id>/', ClubAccountDetailView.as_view(), name='club_account_detail'),
+    path('admin/club-accounts/<int:user_id>/invite/', ClubAccountInviteView.as_view(), name='club_account_invite'),
     path('admin/dashboard/analytics/', DashboardAnalyticsView.as_view(), name='admin_dashboard_analytics'),
     path('admin/dashboard/system/', DashboardSystemView.as_view(), name='admin_dashboard_system'),
     path('admin/dashboard/monitoring/', DashboardMonitoringView.as_view(), name='admin_dashboard_monitoring'),
@@ -262,13 +277,34 @@ GET    /api/courts/{court_id}/       - Get court details
 PUT    /api/courts/{court_id}/       - Update court (admin)
 DELETE /api/courts/{court_id}/       - Delete court (admin)
 
+SLOTS & CLUB PLANNING:
+---------------------
+GET    /api/clubs/{club_id}/slots/?date=YYYY-MM-DD      - Créneaux de chaque terrain (public ; réservations visibles par le club)
+GET    /api/clubs/{club_id}/schedule-exceptions/        - Fermetures et créneaux en plus (club)
+POST   /api/clubs/{club_id}/schedule-exceptions/        - Fermer des créneaux ou ouvrir un créneau en plus (club)
+DELETE /api/schedule-exceptions/{id}/                   - Rouvrir / retirer (club)
+
 BOOKINGS:
 ---------
-GET    /api/bookings/                - List user bookings
-POST   /api/bookings/                - Create new booking
-GET    /api/bookings/{booking_id}/   - Get booking details
+GET    /api/bookings/                - List bookings (player: own; club account: its clubs; admin: all). Filters: status, payment_status, club, court, date, date_from, date_to
+POST   /api/bookings/                - Create new booking (must fit the club planning)
+GET    /api/bookings/{booking_id}/   - Get booking details (with refunds)
 PUT    /api/bookings/{booking_id}/   - Update booking status
+PATCH  /api/bookings/{booking_id}/   - Move booking / change price (club)
 DELETE /api/bookings/{booking_id}/   - Cancel booking
+POST   /api/bookings/{booking_id}/cancel/   - Cancel with reason and optional refund (club)
+POST   /api/bookings/{booking_id}/refunds/  - Record a refund made by the club (club)
+
+CLUB ACCOUNTS (admin):
+---------------------
+GET    /api/admin/club-accounts/              - List club accounts
+POST   /api/admin/club-accounts/              - Create a club account (email, full_name, phone_number, club_ids) and email the invitation
+PATCH  /api/admin/club-accounts/{id}/         - Edit, change clubs, (de)activate
+DELETE /api/admin/club-accounts/{id}/         - Delete (clubs stay)
+POST   /api/admin/club-accounts/{id}/invite/  - Send a new password link
+GET    /api/auth/set-password/?uid=&token=    - Is the link valid?
+POST   /api/auth/set-password/                - Choose a password from the link
+POST   /api/auth/dashboard-password-reset/    - Forgotten password (dashboard accounts)
 
 MATCHES:
 --------

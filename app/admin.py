@@ -5,7 +5,7 @@ from .models import (
     Profile, Club, Court, Booking, Match, MatchParticipant, MatchMessage, MatchComment,
     Rating, CourtRating, Notification, DeviceToken, PlayerStats, CommunityPost, PostReply,
     CommunityGroup, FriendRequest, Friendship, PrivateMessage, BlockedUser, SavedClub,
-    EmailVerificationCode, AppVersion, ApiUsage, ClubBookingInfo
+    EmailVerificationCode, AppVersion, ApiUsage, ClubBookingInfo, BookingRefund, ScheduleException
 )
 
 
@@ -224,3 +224,20 @@ class ClubBookingInfoAdmin(admin.ModelAdmin):
     list_filter = ('method', 'system')
     search_fields = ('club_ref', 'url', 'phone', 'user__username')
     raw_id_fields = ('user',)
+
+
+@admin.register(BookingRefund)
+class BookingRefundAdmin(admin.ModelAdmin):
+    """Remboursements faits par les clubs (enregistrés depuis le dashboard ; PadelUp n'encaisse rien)."""
+    list_display = ('booking', 'amount', 'method', 'created_by', 'created_at')
+    list_filter = ('method',)
+    raw_id_fields = ('booking', 'created_by')
+
+
+@admin.register(ScheduleException)
+class ScheduleExceptionAdmin(admin.ModelAdmin):
+    """Fermetures et créneaux en plus posés par les clubs."""
+    list_display = ('club', 'court', 'kind', 'date', 'start_time', 'end_time', 'price', 'reason')
+    list_filter = ('kind',)
+    search_fields = ('club__name', 'reason')
+    raw_id_fields = ('club', 'court', 'created_by')

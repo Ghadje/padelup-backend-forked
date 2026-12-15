@@ -9,11 +9,11 @@ from django.contrib.auth import authenticate, login, logout
 logger = logging.getLogger(__name__)
 from django.contrib.auth.models import User
 from django.shortcuts import get_object_or_404
-from django.db import models, transaction
+from django.db import IntegrityError, models, transaction
 from django.db.models import Q, Avg, Count, Case, When, IntegerField, Value
 from django.db.models.functions import Concat
 from django.utils import timezone
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, time as dt_time
 
 FREEIMAGE_API_KEY = '6d207e02198a847aa98d0a2a901485a5'
 
@@ -100,7 +100,9 @@ class IsManagerUserRole(permissions.BasePermission):
 
 import random
 
+from . import slots as slot_rules
 from .activity import record_failed_login
+from .club_profile import accepts_activity, incomplete_response, publish_if_complete
 from .background import run_in_background
 from .models import (
     Profile, PlayerStats, Club, Court, Booking, Match, MatchParticipant,
@@ -917,6 +919,8 @@ class ClubListView(APIView):
         # recouvraient les vrais clubs sur la carte. Les comptes admin et manager du dashboard les voient encore.
         if not is_manager_or_admin(request.user):
             clubs = clubs.exclude(address__istartswith=SYNTHETIC_CLUB_ADDRESS)
+            # Fiches de clubs invités, pas encore complètes (club_profile.py) : cachées aux joueurs.
+            clubs = clubs.exclude(is_draft=True)
 
         # If user is a manager (and not an admin), only show clubs they manage
         if request.user.is_authenticated and not is_admin_user(request.user):
@@ -967,6 +971,14 @@ class ClubListView(APIView):
 
         if is_partner:
             clubs = clubs.filter(is_partner=is_partner.lower() == 'true')
+
+        # Clubs sans compte club, pour la liste « Créer un compte club » du dashboard (admins).
+        if request.query_params.get('available') == 'true' and is_admin_user(request.user):
+            clubs = clubs.filter(manager__isnull=True)
+
+        # Tri par nom, pour une pagination stable (« Charger plus »). Le tri par distance plus bas reste prioritaire.
+        if request.query_params.get('ordering') == 'name':
+            clubs = clubs.order_by('name', 'id')
 
         if min_rating:
             clubs = clubs.filter(rating__gte=float(min_rating))
@@ -1054,15 +1066,13 @@ class ClubListView(APIView):
         if not request.user.is_authenticated:
             return Response({'error': 'Veuillez vous connecter pour continuer.'}, status=status.HTTP_401_UNAUTHORIZED)
             
-        if not is_manager_or_admin(request.user):
-            return Response({'error': 'Seuls les administrateurs et les managers peuvent créer un club.'}, status=status.HTTP_403_FORBIDDEN)
+        # Les clubs partenaires et leurs comptes sont créés par les admins (page Comptes clubs) ; un compte
+        # club modifie ses clubs mais n'en crée pas, sinon il pourrait publier des clubs aux joueurs.
+        if not is_admin_user(request.user):
+            return Response({'error': 'Seuls les administrateurs peuvent créer un club.'}, status=status.HTTP_403_FORBIDDEN)
 
         # Build plain dict so we can modify it safely without deep-copying file uploads
         data = {k: v for k, v in request.data.items() if k != 'primary_photo'}
-        
-        # If user is a manager (and not an admin), force them as the manager of the new club
-        if not is_admin_user(request.user):
-            data['manager'] = request.user.id
 
         serializer = ClubSerializer(data=data)
         if serializer.is_valid():
@@ -1075,6 +1085,18 @@ class ClubListView(APIView):
                     club.save(update_fields=['images'])
             return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_201_CREATED)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
+
+
+# Champs qu'un compte club ne change pas sur son club : qui le gère, le statut partenaire et la note.
+CLUB_ADMIN_ONLY_FIELDS = ('manager', 'is_partner', 'rating', 'review_count')
+
+
+def club_update_data(request):
+    data = {k: v for k, v in request.data.items() if k != 'primary_photo'}
+    if not is_admin_user(request.user):
+        for field in CLUB_ADMIN_ONLY_FIELDS:
+            data.pop(field, None)
+    return data
 
 
 def check_club_manager_permission(user, club):
@@ -1100,6 +1122,8 @@ class ClubDetailView(APIView):
         """Get club details"""
         try:
             club = Club.objects.get(id=club_id)
+            if club.is_draft and not check_club_manager_permission(request.user, club):
+                raise Club.DoesNotExist
             serializer = ClubSerializer(club, context={'request': request})
             return Response(serializer.data, status=status.HTTP_200_OK)
         except Club.DoesNotExist:
@@ -1114,7 +1138,7 @@ class ClubDetailView(APIView):
         except Club.DoesNotExist:
             return Response({'error': 'Ce club est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
-        data = {k: v for k, v in request.data.items() if k != 'primary_photo'}
+        data = club_update_data(request)
         serializer = ClubSerializer(club, data=data, partial=True)
         if serializer.is_valid():
             serializer.save()
@@ -1123,6 +1147,7 @@ class ClubDetailView(APIView):
                 if url:
                     club.images = [url] + [u for u in (club.images or []) if u != url]
                     club.save(update_fields=['images'])
+            publish_if_complete(club)
             return Response(ClubSerializer(club, context={'request': request}).data, status=status.HTTP_200_OK)
         return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
@@ -1145,7 +1170,7 @@ class ClubDetailView(APIView):
             club.images = [url] + [u for u in (club.images or []) if u != url]
             club.save(update_fields=['images'])
 
-        data = {k: v for k, v in request.data.items() if k != 'primary_photo'}
+        data = club_update_data(request)
         if data:
             serializer = ClubSerializer(club, data=data, partial=True)
             if serializer.is_valid():
@@ -1153,6 +1178,7 @@ class ClubDetailView(APIView):
             else:
                 return Response(serializer.errors, status=status.HTTP_400_BAD_REQUEST)
 
+        publish_if_complete(club)
         return Response(
             ClubSerializer(club, context={'request': request}).data,
             status=status.HTTP_200_OK
@@ -1184,6 +1210,8 @@ class CourtListView(APIView):
         """Get all courts for a club"""
         try:
             club = Club.objects.get(id=club_id)
+            if club.is_draft and not check_club_manager_permission(request.user, club):
+                raise Club.DoesNotExist
 
             # Check manager permission
             if request.user.is_authenticated and not is_admin_user(request.user):
@@ -1207,6 +1235,9 @@ class CourtListView(APIView):
             club = Club.objects.get(id=club_id)
             if not check_club_manager_permission(request.user, club):
                 return Response({'error': 'Vous n\'avez pas l\'autorisation d\'ajouter un terrain à ce club.'}, status=status.HTTP_403_FORBIDDEN)
+            refusal = incomplete_response(club)
+            if refusal:
+                return refusal
             
             serializer = CourtSerializer(data=request.data)
             if serializer.is_valid():
@@ -1236,6 +1267,9 @@ class CourtDetailView(APIView):
             court = Court.objects.get(id=court_id)
             if not check_club_manager_permission(request.user, court.club):
                 return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier ce terrain.'}, status=status.HTTP_403_FORBIDDEN)
+            refusal = incomplete_response(court.club)
+            if refusal:
+                return refusal
             
             serializer = CourtSerializer(court, data=request.data, partial=True)
             if serializer.is_valid():
@@ -1251,7 +1285,15 @@ class CourtDetailView(APIView):
             court = Court.objects.get(id=court_id)
             if not check_club_manager_permission(request.user, court.club):
                 return Response({'error': 'Vous n\'avez pas l\'autorisation de supprimer ce terrain.'}, status=status.HTTP_403_FORBIDDEN)
-            
+
+            # Supprimer un terrain efface ses réservations : celles à venir doivent d'abord être annulées
+            # (le joueur est alors prévenu) ou déplacées.
+            upcoming = Booking.objects.filter(court=court, status='confirmed', date__gte=timezone.localdate()).count()
+            if upcoming:
+                msg = (f"Ce terrain a {upcoming} réservation(s) à venir. Annulez-les ou déplacez-les d'abord, "
+                       "ou rendez le terrain non réservable.")
+                return Response({'error': msg, 'detail': msg}, status=status.HTTP_400_BAD_REQUEST)
+
             court.delete()
             return Response({'message': 'Terrain supprimé.'}, status=status.HTTP_204_NO_CONTENT)
         except Court.DoesNotExist:
@@ -1273,7 +1315,7 @@ class BookingListView(APIView):
 
         # Filter bookings based on user role. The serializer reads the court,
         # its club and the user of every booking: load them in the same query.
-        bookings = Booking.objects.select_related('court__club', 'user')
+        bookings = Booking.objects.select_related('court__club', 'user__profile')
 
         if request.user.is_authenticated:
             if is_admin_user(request.user):
@@ -1295,14 +1337,32 @@ class BookingListView(APIView):
             return Response({'error': 'Veuillez vous connecter pour continuer.'}, status=status.HTTP_401_UNAUTHORIZED)
 
         # Mark finished bookings as completed (same rule as Booking.update_status),
-        # in one UPDATE instead of loading and saving every booking.
+        # in one UPDATE instead of loading and saving every booking. A booking that ends at
+        # 00:00 ends at midnight, so it is still running on its own date.
         now = timezone.localtime()
         bookings.filter(status='confirmed').filter(
-            Q(date__lt=now.date()) | Q(date=now.date(), end_time__lt=now.time())
+            Q(date__lt=now.date())
+            | (Q(date=now.date(), end_time__lt=now.time()) & ~Q(end_time=dt_time(0, 0)))
         ).update(status='completed')
 
         if status_filter:
             bookings = bookings.filter(status=status_filter)
+
+        payment_status = request.query_params.get('payment_status')
+        if payment_status:
+            bookings = bookings.filter(payment_status=payment_status)
+
+        for param, field in (('club', 'court__club_id'), ('court', 'court_id')):
+            value = request.query_params.get(param)
+            if value:
+                try:
+                    bookings = bookings.filter(**{field: int(value)})
+                except (TypeError, ValueError):
+                    pass
+
+        day = request.query_params.get('date', '')
+        if day:
+            bookings = bookings.filter(date=day)
 
         if date_from:
             bookings = bookings.filter(date__gte=date_from)
@@ -1324,174 +1384,209 @@ class BookingListView(APIView):
             }, status=status.HTTP_400_BAD_REQUEST)
 
         serializer = BookingSerializer(data=request.data)
-        if serializer.is_valid():
-            # Check for conflicts
-            court_id = serializer.validated_data['court'].id
-            date = serializer.validated_data['date']
-            start_time = serializer.validated_data['start_time']
+        if not serializer.is_valid():
+            from .exceptions import extract_first_error
+            err_msg = extract_first_error(serializer.errors)
+            return Response({'error': err_msg, 'detail': err_msg}, status=status.HTTP_400_BAD_REQUEST)
 
-            existing = Booking.objects.filter(
-                court_id=court_id,
-                date=date,
-                start_time=start_time,
-                status__in=['confirmed']
-            ).exists()
+        def refuse(message):
+            return Response({'error': message, 'detail': message}, status=status.HTTP_400_BAD_REQUEST)
 
-            if existing:
-                return Response({'error': 'Ce créneau est déjà réservé. Veuillez en choisir un autre.'}, status=status.HTTP_400_BAD_REQUEST)
+        court = serializer.validated_data['court']
+        day = serializer.validated_data['date']
+        start = slot_rules.to_minutes(serializer.validated_data['start_time'])
+        if serializer.validated_data.get('end_time') is not None:
+            end = slot_rules.to_minutes(serializer.validated_data['end_time'], is_end=True)
+        elif serializer.validated_data.get('duration'):
+            end = start + serializer.validated_data['duration']
+        else:
+            end = start + (court.slot_duration or 60)
+        if end <= start or end > slot_rules.MIDNIGHT:
+            return refuse("L'heure de fin doit être après l'heure de début, et au plus tard à minuit.")
 
-            booking = serializer.save(user=request.user)
+        if not accepts_activity(court.club):
+            return refuse("Ce club n'accepte pas encore de réservations dans PadelUp.")
 
-            # Send confirmation email
-            from .email_service import send_booking_confirmation
-            send_booking_confirmation(request.user, booking)
+        # Le créneau doit exister dans le planning du club (horaires, fermetures, créneaux en plus).
+        problem = slot_rules.check_bookable(court, day, start, end)
+        if problem:
+            return refuse(problem)
 
-            # Send in-app notification to player
-            try:
-                date_str = booking.date.strftime('%d/%m/%Y')
-                start_str = booking.start_time.strftime('%H:%M')
-                club = booking.court.club
-                create_notification(
-                    user=request.user,
-                    notification_type='booking_confirmed',
-                    message=f"Votre réservation au club {club.name} le {date_str} à {start_str} a été confirmée !",
-                    club=club,
-                    target='mobile',
-                    title="Réservation confirmée"
+        try:
+            with transaction.atomic():
+                # Verrou sur le terrain : deux joueurs ne peuvent pas prendre le même créneau en même temps.
+                Court.objects.select_for_update().get(pk=court.pk)
+                if slot_rules.find_conflict(court, day, start, end):
+                    return refuse('Ce créneau est déjà réservé. Veuillez en choisir un autre.')
+                booking = serializer.save(
+                    user=request.user, end_time=slot_rules.to_time(end), duration=end - start,
+                    currency=court.club.currency or 'EUR',
                 )
+                extra_price = slot_rules.extra_slot_price(court, day, start, end)
+                if extra_price is not None:
+                    booking.total_amount = extra_price
+                    booking.save(update_fields=['total_amount'])
+        except IntegrityError:
+            return refuse('Ce créneau est déjà réservé. Veuillez en choisir un autre.')
 
-                # Notify club manager on dashboard
-                if club.manager and club.manager != request.user:
-                    player_name = (request.user.profile.full_name or request.user.username) if hasattr(request.user, 'profile') else request.user.username
-                    create_notification(
-                        user=club.manager,
-                        notification_type='new_booking',
-                        message=f"Nouvelle réservation : {booking.court.name} le {date_str} à {start_str} par {player_name}.",
-                        club=club,
-                        target='dashboard',
-                        title="Nouvelle réservation reçue"
-                    )
-            except Exception as e:
-                logger.error(f"Failed to send booking notifications: {e}")
+        # Send confirmation email
+        from .email_service import send_booking_confirmation
+        send_booking_confirmation(request.user, booking)
 
-            return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)
+        # Send in-app notification to player
+        try:
+            date_str = booking.date.strftime('%d/%m/%Y')
+            start_str = booking.start_time.strftime('%H:%M')
+            club = booking.court.club
+            create_notification(
+                user=request.user,
+                notification_type='booking_confirmed',
+                message=f"Votre réservation au club {club.name} le {date_str} à {start_str} a été confirmée !",
+                club=club,
+                target='mobile',
+                title="Réservation confirmée"
+            )
 
-        from .exceptions import extract_first_error
-        err_msg = extract_first_error(serializer.errors)
-        return Response({'error': err_msg, 'detail': err_msg}, status=status.HTTP_400_BAD_REQUEST)
+            # Notify club manager on dashboard
+            if club.manager and club.manager != request.user:
+                player_name = (request.user.profile.full_name or request.user.username) if hasattr(request.user, 'profile') else request.user.username
+                create_notification(
+                    user=club.manager,
+                    notification_type='new_booking',
+                    message=f"Nouvelle réservation : {booking.court.name} le {date_str} à {start_str} par {player_name}.",
+                    club=club,
+                    target='dashboard',
+                    title="Nouvelle réservation reçue"
+                )
+        except Exception as e:
+            logger.error(f"Failed to send booking notifications: {e}")
+
+        return Response(BookingSerializer(booking).data, status=status.HTTP_201_CREATED)
 
 
 class BookingDetailView(APIView):
-    """Booking detail API"""
+    """Réservation : le joueur qui l'a prise, le gestionnaire du club et les admins y ont accès.
+
+    GET : détail (avec les remboursements). PUT {status} : changement de statut. PATCH : modification par
+    le club (terrain, date, heure, durée, prix ; voir booking_actions.modify_booking). DELETE : annulation."""
     permission_classes = [IsAuthenticated]
+
+    @staticmethod
+    def _load(booking_id):
+        return Booking.objects.select_related('court__club', 'user__profile').get(id=booking_id)
+
+    @staticmethod
+    def _manages(user, booking):
+        return check_club_manager_permission(user, booking.court.club)
 
     def get(self, request, booking_id):
         """Get booking details"""
+        from .serializers import BookingDetailSerializer
         try:
-            booking = Booking.objects.get(id=booking_id)
-            # Check permission
-            if booking.user != request.user and not is_admin_user(request.user):
-                return Response({'error': 'Vous n\'avez pas accès à cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
-
-            booking.update_status()
-            serializer = BookingSerializer(booking)
-            return Response(serializer.data, status=status.HTTP_200_OK)
+            booking = self._load(booking_id)
         except Booking.DoesNotExist:
             return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
+        if booking.user != request.user and not self._manages(request.user, booking):
+            return Response({'error': 'Vous n\'avez pas accès à cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
+        booking.update_status()
+        return Response(BookingDetailSerializer(booking).data, status=status.HTTP_200_OK)
 
     def put(self, request, booking_id):
         """Update booking status"""
+        from .booking_actions import BookingActionError, cancel_booking
         try:
-            booking = Booking.objects.get(id=booking_id)
-            # Check permission
-            is_admin = is_admin_user(request.user)
-
-            if booking.user != request.user and not is_admin:
-                return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
-
-            new_status = request.data.get('status')
-            allowed_statuses = ['cancelled', 'confirmed']
-            if is_admin:
-                allowed_statuses = ['confirmed', 'cancelled', 'completed']
-
-            if new_status in allowed_statuses:
-                old_status = booking.status
-                booking.status = new_status
-                booking.save()
-
-                if new_status == 'confirmed' and old_status != 'confirmed':
-                    # Send French confirmation email
-                    try:
-                        from .email_service import send_booking_confirmation_fr
-                        send_booking_confirmation_fr(booking.user, booking)
-                    except Exception as e:
-                        print(f"Failed to send booking confirmation email: {e}")
-
-                    # Send in-app notification
-                    try:
-                        date_str = booking.date.strftime('%d/%m/%Y')
-                        start_str = booking.start_time.strftime('%H:%M')
-                        msg = f"Votre réservation au club {booking.court.club.name} le {date_str} à {start_str} a été confirmée !"
-                        create_notification(
-                            user=booking.user,
-                            notification_type='booking_confirmed',
-                            message=msg,
-                            club=booking.court.club,
-                            target='mobile',
-                            title="Réservation confirmée"
-                        )
-                    except Exception as e:
-                        logger.error(f"Failed to create app notification: {e}")
-
-                return Response(BookingSerializer(booking).data, status=status.HTTP_200_OK)
-            return Response({'error': 'Ce changement de statut n\'est pas possible pour cette réservation.'}, status=status.HTTP_400_BAD_REQUEST)
+            booking = self._load(booking_id)
         except Booking.DoesNotExist:
             return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
 
-    def delete(self, request, booking_id):
-        """Cancel booking"""
-        try:
-            booking = Booking.objects.get(id=booking_id)
-            # Check permission
-            if booking.user != request.user and not is_admin_user(request.user):
-                return Response({'error': 'Vous n\'avez pas l\'autorisation d\'annuler cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
+        is_admin = is_admin_user(request.user)
+        manages = self._manages(request.user, booking)
+        if booking.user != request.user and not manages:
+            return Response({'error': 'Vous n\'avez pas l\'autorisation de modifier cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
 
-            booking.status = 'cancelled'
-            booking.save()
+        new_status = request.data.get('status')
+        allowed_statuses = ['confirmed', 'cancelled', 'completed'] if is_admin else ['cancelled', 'confirmed']
+        if new_status not in allowed_statuses:
+            return Response({'error': 'Ce changement de statut n\'est pas possible pour cette réservation.'}, status=status.HTTP_400_BAD_REQUEST)
+        if new_status == booking.status:
+            return Response(BookingSerializer(booking).data, status=status.HTTP_200_OK)
 
-            # Notify user & manager
+        if new_status == 'cancelled':
+            try:
+                cancel_booking(booking, request.user, request.data.get('reason', ''))
+            except BookingActionError as exc:
+                return Response({'error': exc.message, 'detail': exc.message}, status=exc.status_code)
+            return Response(BookingSerializer(booking).data, status=status.HTTP_200_OK)
+
+        if new_status == 'confirmed':
+            # Remettre une réservation annulée : le créneau doit encore être libre.
+            start = slot_rules.to_minutes(booking.start_time)
+            end = slot_rules.to_minutes(booking.end_time, is_end=True)
+            try:
+                with transaction.atomic():
+                    Court.objects.select_for_update().get(pk=booking.court_id)
+                    if slot_rules.find_conflict(booking.court, booking.date, start, end, exclude_booking_id=booking.id):
+                        msg = 'Ce créneau a été réservé par quelqu\'un d\'autre entre-temps.'
+                        return Response({'error': msg, 'detail': msg}, status=status.HTTP_400_BAD_REQUEST)
+                    booking.status = 'confirmed'
+                    booking.cancelled_at = None
+                    booking.cancelled_by = None
+                    booking.cancellation_reason = ''
+                    booking.save()
+            except IntegrityError:
+                msg = 'Ce créneau a été réservé par quelqu\'un d\'autre entre-temps.'
+                return Response({'error': msg, 'detail': msg}, status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                from .email_service import send_booking_confirmation_fr
+                send_booking_confirmation_fr(booking.user, booking)
+            except Exception as e:
+                logger.error(f"Failed to send booking confirmation email: {e}")
             try:
                 date_str = booking.date.strftime('%d/%m/%Y')
                 start_str = booking.start_time.strftime('%H:%M')
-                club = booking.court.club
-                # If cancelled by manager/admin, notify player
-                if request.user != booking.user:
-                    create_notification(
-                        user=booking.user,
-                        notification_type='booking_cancelled',
-                        message=f"Votre réservation au club {club.name} le {date_str} à {start_str} a été annulée.",
-                        club=club,
-                        target='mobile',
-                        title="Réservation annulée"
-                    )
-                # If cancelled by player, notify club manager on dashboard
-                elif club.manager:
-                    player_name = (booking.user.profile.full_name or booking.user.username) if hasattr(booking.user, 'profile') else booking.user.username
-                    create_notification(
-                        user=club.manager,
-                        notification_type='booking_cancelled',
-                        message=f"Réservation annulée : {booking.court.name} le {date_str} à {start_str} par {player_name}.",
-                        club=club,
-                        target='dashboard',
-                        title="Réservation annulée"
-                    )
+                create_notification(
+                    user=booking.user,
+                    notification_type='booking_confirmed',
+                    message=f"Votre réservation au club {booking.court.club.name} le {date_str} à {start_str} a été confirmée !",
+                    club=booking.court.club,
+                    target='mobile',
+                    title="Réservation confirmée"
+                )
             except Exception as e:
-                logger.error(f"Failed to send booking cancellation notifications: {e}")
+                logger.error(f"Failed to create app notification: {e}")
+            return Response(BookingSerializer(booking).data, status=status.HTTP_200_OK)
 
-            return Response({'message': 'Réservation annulée.'}, status=status.HTTP_200_OK)
+        # 'completed' (admins)
+        booking.status = new_status
+        booking.save(update_fields=['status', 'updated_at'])
+        return Response(BookingSerializer(booking).data, status=status.HTTP_200_OK)
 
+    def patch(self, request, booking_id):
+        """Modification par le club : terrain, date, heure, durée, prix."""
+        from .club_space import modify_booking_response
+        try:
+            booking = self._load(booking_id)
         except Booking.DoesNotExist:
             return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
+        if not self._manages(request.user, booking):
+            return Response({'error': 'Seul le club peut modifier une réservation.'}, status=status.HTTP_403_FORBIDDEN)
+        return modify_booking_response(request, booking)
+
+    def delete(self, request, booking_id):
+        """Cancel booking"""
+        from .booking_actions import BookingActionError, cancel_booking
+        try:
+            booking = self._load(booking_id)
+        except Booking.DoesNotExist:
+            return Response({'error': 'Cette réservation est introuvable.'}, status=status.HTTP_404_NOT_FOUND)
+        if booking.user != request.user and not self._manages(request.user, booking):
+            return Response({'error': 'Vous n\'avez pas l\'autorisation d\'annuler cette réservation.'}, status=status.HTTP_403_FORBIDDEN)
+        try:
+            cancel_booking(booking, request.user, request.data.get('reason', ''))
+        except BookingActionError as exc:
+            return Response({'error': exc.message, 'detail': exc.message}, status=exc.status_code)
+        return Response({'message': 'Réservation annulée.'}, status=status.HTTP_200_OK)
 
 
 # ============================================================================

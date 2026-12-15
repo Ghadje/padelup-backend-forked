@@ -258,6 +258,9 @@ EMAIL_HOST_PASSWORD = os.environ.get('EMAIL_HOST_PASSWORD', '')
 EMAIL_TIMEOUT = int(os.environ.get('EMAIL_TIMEOUT', 15))
 DEFAULT_FROM_EMAIL = os.environ.get('DEFAULT_FROM_EMAIL', 'noreply@padelup.com')
 
+# Adresse du dashboard, pour les liens envoyés aux comptes club (invitation, mot de passe oublié).
+DASHBOARD_URL = os.environ.get('DASHBOARD_URL', 'https://www.padel-up.io').rstrip('/')
+
 
 # PadelUp+ (réservation auto payante) : achats App Store vérifiés par la signature d'Apple (StoreKit 2).
 # APPLE_APP_IDS : « bundle=identifiant Apple de l'app » (le nombre affiché sur App Store Connect), requis pour les achats

@@ -6,9 +6,18 @@ from .models import (
     Profile, PlayerStats, Club, Court, Booking, Match, MatchParticipant,
     MatchMessage, MatchComment, Rating, CourtRating, Notification, DeviceToken, CommunityPost,
     PostReply, CommunityGroup, FriendRequest, Friendship, PrivateMessage,
-    BlockedUser, SavedClub
+    BlockedUser, SavedClub, BookingRefund, ScheduleException
 )
+from . import slots as slot_rules
 
+
+
+def _is_dashboard_user(user):
+    """Admin ou compte club (même règle que views.is_manager_or_admin, sans import circulaire)."""
+    if user.is_superuser or user.is_staff:
+        return True
+    profile = getattr(user, 'profile', None)
+    return bool(profile and profile.role in ('admin', 'superadmin', 'manager'))
 
 
 def get_user_avatar_url(profile, request=None):
@@ -159,15 +168,47 @@ class CourtSerializer(serializers.ModelSerializer):
         fields = [
             'id', 'club', 'club_name', 'name', 'court_type', 'is_indoor',
             'is_available', 'prices', 'price_per_hour', 'current_price',
-            'features', 'created_at', 'updated_at'
+            'features', 'slot_duration', 'schedule', 'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'club_name', 'current_price', 'created_at', 'updated_at']
-        extra_kwargs = {
-            'club': {'required': False}  # Club is set from URL, not from POST data
-        }
+        # Le club vient de l'URL à la création et ne change jamais ensuite : un gestionnaire ne peut
+        # pas déplacer un terrain vers le club d'un autre.
+        read_only_fields = ['id', 'club', 'club_name', 'current_price', 'created_at', 'updated_at']
 
     def get_current_price(self, obj):
         return obj.get_current_price()
+
+    def validate_slot_duration(self, value):
+        if value < slot_rules.MIN_DURATION or value > slot_rules.MAX_DURATION:
+            raise serializers.ValidationError('La durée d\'un créneau doit être comprise entre 30 minutes et 4 heures.')
+        return value
+
+    def validate_schedule(self, value):
+        error = slot_rules.validate_hours(value or {})
+        if error:
+            raise serializers.ValidationError(error)
+        return value or {}
+
+    def validate_prices(self, value):
+        if value in (None, ''):
+            return {}
+        if not isinstance(value, dict):
+            raise serializers.ValidationError('Les tarifs sont illisibles.')
+        for key in ('peak_start', 'peak_end'):
+            if value.get(key) and not slot_rules._RANGE.match(f"{value[key]}-23:59"):
+                raise serializers.ValidationError('Les heures pleines doivent être au format HH:MM.')
+        for key in ('peak', 'weekend', 'off_peak'):
+            if value.get(key) not in (None, ''):
+                try:
+                    if float(value[key]) < 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    raise serializers.ValidationError('Les tarifs doivent être des nombres positifs.')
+        return value
+
+    def validate_price_per_hour(self, value):
+        if value is not None and value < 0:
+            raise serializers.ValidationError('Le tarif doit être un nombre positif.')
+        return value
 
 
 class ClubSerializer(serializers.ModelSerializer):
@@ -183,10 +224,40 @@ class ClubSerializer(serializers.ModelSerializer):
             'id', 'name', 'address', 'city', 'postal_code', 'latitude', 'longitude',
             'phone', 'email', 'website', 'reservation_link', 'images', 'primary_photo', 'rating',
             'review_count', 'opening_hours', 'amenities', 'price_min', 'price_max',
-            'currency', 'is_partner', 'manager', 'courts', 'distance', 'price_range',
+            'currency', 'is_partner', 'is_draft', 'manager', 'courts', 'distance', 'price_range',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'review_count', 'distance', 'price_range', 'primary_photo', 'created_at', 'updated_at']
+        read_only_fields = ['id', 'review_count', 'distance', 'price_range', 'primary_photo', 'is_draft', 'created_at', 'updated_at']
+
+    def to_representation(self, obj):
+        data = super().to_representation(obj)
+        # Fiche du club (champs obligatoires, pourcentage) : pour le dashboard seulement.
+        request = self.context.get('request')
+        user = getattr(request, 'user', None)
+        if user is not None and user.is_authenticated and _is_dashboard_user(user):
+            from .club_profile import completion
+            data['profile_completion'] = completion(obj)
+        return data
+
+    def validate_manager(self, user):
+        # Un compte club gère un seul club (et un club n'a qu'un compte, Club.manager).
+        if user is None:
+            return user
+        others = Club.objects.filter(manager=user)
+        if self.instance is not None:
+            others = others.exclude(pk=self.instance.pk)
+        if others.exists():
+            raise serializers.ValidationError(
+                f"Ce compte club gère déjà le club « {others.first().name} ». Un compte ne gère qu'un club."
+            )
+        return user
+
+    def validate_opening_hours(self, value):
+        # Les horaires du club donnent les créneaux des terrains qui n'ont pas les leurs (slots.py).
+        error = slot_rules.validate_hours(value or {})
+        if error:
+            raise serializers.ValidationError(error)
+        return value or {}
 
     def get_primary_photo(self, obj):
         """Return the first cloud-hosted image URL, or the local ImageField URL as fallback."""
@@ -217,36 +288,96 @@ class ClubSerializer(serializers.ModelSerializer):
         }
 
 
+class BookingRefundSerializer(serializers.ModelSerializer):
+    method_display = serializers.CharField(source='get_method_display', read_only=True)
+    created_by_name = serializers.SerializerMethodField()
+
+    class Meta:
+        model = BookingRefund
+        fields = ['id', 'amount', 'method', 'method_display', 'reason', 'created_by_name', 'created_at']
+        read_only_fields = fields
+
+    def get_created_by_name(self, obj):
+        user = obj.created_by
+        if not user:
+            return None
+        profile = getattr(user, 'profile', None)
+        return (profile.full_name if profile and profile.full_name else None) or user.username
+
+
 class BookingSerializer(serializers.ModelSerializer):
     """Booking serializer"""
     court_name = serializers.CharField(source='court.name', read_only=True)
     club_name = serializers.CharField(source='court.club.name', read_only=True)
+    club_id = serializers.IntegerField(source='court.club_id', read_only=True)
     user_name = serializers.CharField(source='user.username', read_only=True)
+    user_full_name = serializers.SerializerMethodField()
     user_email = serializers.CharField(source='user.email', read_only=True)
+    user_phone = serializers.SerializerMethodField()
     status_display = serializers.CharField(source='get_status_display', read_only=True)
+    payment_status_display = serializers.CharField(source='get_payment_status_display', read_only=True)
+    cancelled_by_club = serializers.SerializerMethodField()
 
     class Meta:
         model = Booking
         fields = [
-            'id', 'court', 'court_name', 'club_name', 'user', 'user_name', 'user_email',
-            'date', 'start_time', 'end_time', 'duration', 'status', 'status_display',
-            'total_amount', 'currency', 'payment_intent_id', 'payment_status',
+            'id', 'court', 'court_name', 'club_id', 'club_name', 'user', 'user_name', 'user_full_name',
+            'user_email', 'user_phone', 'date', 'start_time', 'end_time', 'duration', 'status', 'status_display',
+            'total_amount', 'currency', 'payment_intent_id', 'payment_status', 'payment_status_display',
+            'refunded_amount', 'cancelled_at', 'cancellation_reason', 'cancelled_by_club',
             'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'court_name', 'club_name', 'user_name', 'user_email', 'status_display', 'created_at', 'updated_at']
-        validators = [
-            serializers.UniqueTogetherValidator(
-                queryset=Booking.objects.all(),
-                fields=['court', 'date', 'start_time'],
-                message="Ce terrain est déjà réservé pour la date et l'heure sélectionnées."
-            )
+        # Le joueur choisit le terrain et l'heure ; le prix, le statut et le paiement sont fixés par le
+        # serveur ou par le club (annulation, remboursement).
+        read_only_fields = [
+            'id', 'court_name', 'club_id', 'club_name', 'user', 'user_name', 'user_full_name', 'user_email',
+            'user_phone', 'status', 'status_display', 'total_amount', 'currency', 'payment_intent_id',
+            'payment_status', 'payment_status_display', 'refunded_amount', 'cancelled_at',
+            'cancellation_reason', 'cancelled_by_club', 'created_at', 'updated_at'
         ]
+        # Les conflits de créneau sont vérifiés dans la vue (chevauchements, sous verrou) : le validateur
+        # automatique refusait aussi les créneaux libérés par une annulation.
+        validators = []
+        extra_kwargs = {'duration': {'required': False}, 'end_time': {'required': False}}
+
+    def get_user_full_name(self, obj):
+        profile = getattr(obj.user, 'profile', None)
+        return (profile.full_name if profile else '') or obj.user.get_full_name() or obj.user.username
+
+    def get_user_phone(self, obj):
+        profile = getattr(obj.user, 'profile', None)
+        return profile.phone_number if profile else ''
+
+    def get_cancelled_by_club(self, obj):
+        return bool(obj.status == 'cancelled' and obj.cancelled_by_id and obj.cancelled_by_id != obj.user_id)
 
     def create(self, validated_data):
         booking = super().create(validated_data)
         booking.total_amount = booking.calculate_total()
         booking.save()
         return booking
+
+
+class BookingDetailSerializer(BookingSerializer):
+    """Réservation avec l'historique des remboursements (fiche du dashboard)."""
+    refunds = BookingRefundSerializer(many=True, read_only=True)
+
+    class Meta(BookingSerializer.Meta):
+        fields = BookingSerializer.Meta.fields + ['refunds']
+        read_only_fields = BookingSerializer.Meta.read_only_fields + ['refunds']
+
+
+class ScheduleExceptionSerializer(serializers.ModelSerializer):
+    kind_display = serializers.CharField(source='get_kind_display', read_only=True)
+    court_name = serializers.CharField(source='court.name', read_only=True, default=None)
+
+    class Meta:
+        model = ScheduleException
+        fields = [
+            'id', 'club', 'court', 'court_name', 'kind', 'kind_display', 'date', 'start_time', 'end_time',
+            'price', 'reason', 'created_at'
+        ]
+        read_only_fields = ['id', 'club', 'court_name', 'kind_display', 'created_at']
 
 
 class MatchParticipantSerializer(serializers.ModelSerializer):
