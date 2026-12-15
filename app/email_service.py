@@ -1,3 +1,5 @@
+import html
+
 from django.conf import settings
 from django.core.mail import EmailMultiAlternatives
 from django.utils import timezone
@@ -495,13 +497,130 @@ def send_match_auto_resolved_email(user, match, is_organizer=False):
     return _send_email(user.email, subject, html_content, kind='match_auto_resolved', user=user)
 
 
+_MONTHS_FR = ['janvier', 'février', 'mars', 'avril', 'mai', 'juin', 'juillet', 'août', 'septembre',
+              'octobre', 'novembre', 'décembre']
+_DAYS_FR = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche']
+
+
+def french_date(day):
+    """date → « samedi 19 décembre 2026 »."""
+    return f"{_DAYS_FR[day.weekday()]} {day.day} {_MONTHS_FR[day.month - 1]} {day.year}"
+
+
+def _layout(title, body_html):
+    from django.utils.html import escape
+    return f"""
+    <div style="font-family: 'Inter', Arial, sans-serif; max-width: 600px; margin: 0 auto; background: #f8fafc; padding: 24px;">
+        <div style="background: #094A73; color: white; padding: 24px; border-radius: 16px 16px 0 0; text-align: center;">
+            <h1 style="margin: 0; font-size: 24px;">PadelUp</h1>
+            <p style="margin: 8px 0 0; opacity: 0.9;">{escape(title)}</p>
+        </div>
+        <div style="background: white; padding: 24px; border-radius: 0 0 16px 16px;">
+            {body_html}
+            <p style="color: #6b7280; font-size: 14px;">L'équipe PadelUp</p>
+        </div>
+    </div>
+    """
+
+
+def _button(url, label):
+    from django.utils.html import escape
+    return (f'<p style="text-align: center; margin: 24px 0;"><a href="{escape(url)}" style="background: #094A73; '
+            f'color: white; padding: 12px 24px; border-radius: 999px; text-decoration: none; font-weight: bold;">'
+            f'{escape(label)}</a></p>'
+            f'<p style="color: #6b7280; font-size: 12px; word-break: break-all;">Si le bouton ne fonctionne pas, '
+            f'copiez ce lien dans votre navigateur : {escape(url)}</p>')
+
+
+def send_booking_update_email(user, booking, kind, reason='', amount=None, previous=None):
+    """Prévient le joueur qu'un club a annulé, déplacé ou remboursé sa réservation.
+
+    kind : « cancelled », « rescheduled » ou « refunded ». previous : texte de l'ancien créneau (déplacement)."""
+    from django.utils.html import escape
+    club = booking.court.club
+    when = f"{french_date(booking.date)}, {booking.start_time.strftime('%H:%M')} - {booking.end_time.strftime('%H:%M')}"
+    details = (
+        f'<div style="background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; margin: 16px 0;">'
+        f'<h3 style="margin: 0 0 12px; color: #094A73;">{escape(club.name)}</h3>'
+        f'<p style="margin: 4px 0;"><strong>Terrain :</strong> {escape(booking.court.name)}</p>'
+        f'<p style="margin: 4px 0;"><strong>Créneau :</strong> {escape(when)}</p>'
+        + (f'<p style="margin: 4px 0;"><strong>Ancien créneau :</strong> {escape(previous)}</p>' if previous else '')
+        + (f'<p style="margin: 4px 0;"><strong>Motif :</strong> {escape(reason)}</p>' if reason else '')
+        + '</div>'
+    )
+    contact = ''
+    if club.phone or club.email:
+        contact = ('<p style="color: #6b7280; font-size: 14px;">Une question ? Contactez le club : '
+                   + escape(' · '.join(x for x in [club.phone, club.email] if x)) + '</p>')
+    name = escape(user.first_name or getattr(getattr(user, 'profile', None), 'full_name', '') or user.username)
+
+    if kind == 'cancelled':
+        subject = f'Réservation annulée - {club.name}'
+        title = 'Réservation annulée par le club'
+        intro = f'<p>Bonjour <strong>{name}</strong>,</p><p>Le club a annulé votre réservation.</p>'
+        if amount:
+            intro += (f'<p>Le club vous a remboursé <strong>{escape(amount)} {escape(booking.currency)}</strong>.</p>')
+    elif kind == 'rescheduled':
+        subject = f'Réservation modifiée - {club.name}'
+        title = 'Réservation modifiée par le club'
+        intro = f'<p>Bonjour <strong>{name}</strong>,</p><p>Le club a modifié votre réservation. Voici le nouveau créneau :</p>'
+    else:
+        subject = f'Remboursement - {club.name}'
+        title = 'Remboursement'
+        intro = (f'<p>Bonjour <strong>{name}</strong>,</p><p>Le club vous a remboursé '
+                 f'<strong>{escape(amount)} {escape(booking.currency)}</strong> pour cette réservation.</p>')
+
+    return _send_email(user.email, subject, _layout(title, intro + details + contact),
+                       kind=f'booking_{kind}', user=user)
+
+
+def send_club_account_invitation(user, link, clubs, complete_profile=False):
+    """Invitation d'un club partenaire : lien pour choisir son mot de passe du dashboard."""
+    from django.utils.html import escape
+    names = ', '.join(c.name for c in clubs) or 'votre club'
+    body = (
+        f'<p>Bonjour <strong>{escape(user.profile.full_name or user.email)}</strong>,</p>'
+        f'<p>Votre espace club PadelUp est prêt pour <strong>{escape(names)}</strong>.</p>'
+        + ('<p><strong>Première étape :</strong> complétez la fiche de votre club (adresse, téléphone, horaires…). '
+           'Elle sera visible des joueurs et pourra recevoir des réservations dès qu\'elle sera complète.</p>'
+           if complete_profile else '')
+        + '<p>Depuis cet espace, vous pouvez :</p>'
+        '<ul style="color: #374151;">'
+        '<li>mettre à jour les horaires, l\'adresse et les coordonnées du club ;</li>'
+        '<li>ajouter vos terrains, leurs créneaux et leurs tarifs ;</li>'
+        '<li>suivre, modifier, annuler et rembourser les réservations.</li>'
+        '</ul>'
+        f'<p>Votre identifiant est <strong>{escape(user.email)}</strong>. Choisissez votre mot de passe :</p>'
+        + _button(link, 'Choisir mon mot de passe')
+        + '<p style="color: #6b7280; font-size: 14px;">Ce lien est valable 3 jours. Passé ce délai, '
+          'demandez-nous un nouveau lien ou utilisez « Mot de passe oublié ? » sur la page de connexion.</p>'
+    )
+    return _send_email(user.email, 'Votre espace club PadelUp', _layout('Votre espace club', body),
+                       kind='club_invitation', user=user)
+
+
+def send_dashboard_password_reset(user, link):
+    """Lien de réinitialisation du mot de passe du dashboard (comptes club et admin)."""
+    from django.utils.html import escape
+    body = (
+        f'<p>Bonjour <strong>{escape(getattr(user.profile, "full_name", "") or user.email)}</strong>,</p>'
+        '<p>Vous avez demandé à changer le mot de passe de votre espace PadelUp.</p>'
+        + _button(link, 'Choisir un nouveau mot de passe')
+        + '<p style="color: #6b7280; font-size: 14px;">Ce lien est valable 3 jours. '
+          'Si vous n\'avez rien demandé, ignorez cet e-mail : votre mot de passe ne change pas.</p>'
+    )
+    return _send_email(user.email, 'PadelUp - Nouveau mot de passe', _layout('Nouveau mot de passe', body),
+                       kind='password_reset', user=user)
+
+
 def _send_email(to_email, subject, html_content, kind='other', user=None):
     """Send an email using Django's configured mail backend, and log the attempt
     (kind and outcome, for the dashboard; see activity.record_email)."""
     from .activity import record_email
 
     try:
-        text_content = strip_tags(html_content)
+        # Version texte : sans balises, et sans les entités HTML (&amp; casserait les liens).
+        text_content = html.unescape(strip_tags(html_content))
         msg = EmailMultiAlternatives(
             subject=subject,
             body=text_content,
