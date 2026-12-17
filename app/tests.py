@@ -1036,6 +1036,7 @@ class AlertTests(TestCase):
 
 from datetime import datetime, timezone as dt_timezone
 
+from django.core.cache import cache
 from rest_framework.authtoken.models import Token
 
 OSM_PITCH = {'type': 'way', 'id': 1055573160, 'center': {'lat': 42.507958, 'lon': 1.527211},
@@ -1045,6 +1046,7 @@ OSM_PITCH = {'type': 'way', 'id': 1055573160, 'center': {'lat': 42.507958, 'lon'
 
 class ClubFromOSMTests(TestCase):
     def setUp(self):
+        cache.clear()  # compteurs de la limite de 20 ajouts par minute, d'un test à l'autre
         self.user = User.objects.create_user(username='osm', email='osm@example.com', password='pass12345')
         self.client = APIClient()
         self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=self.user).key)
@@ -1073,6 +1075,23 @@ class ClubFromOSMTests(TestCase):
         self.assertEqual((r.status_code, r.json()['id']), (200, club.id))
         self.assertEqual(run_query.call_count, 1)
         self.assertEqual(Club.objects.filter(osm_id='way/1055573160').count(), 1)
+
+    @patch('app.opendata.run_query', return_value=[OSM_PITCH])
+    def test_app_gets_source_and_osm_id(self, _):
+        """L'app reconnaît un club enregistré depuis OpenStreetMap (ou le recensement, Sirene) et garde sa fiche riche."""
+        club_id = self.post(osm_id='way/1055573160').json()['id']
+        for data in (self.post(osm_id='way/1055573160').json(), self.client.get(f'/api/clubs/{club_id}/').json()):
+            self.assertEqual((data['source'], data['osm_id']), ('osm', 'way/1055573160'))
+        res = Club.objects.create(name='Pistes de Padel', source='res', osm_id='res/I262200017', address='7 rue Drayes de Meyne',
+                                  city='Nyons', postal_code='26110', latitude=44.358831, longitude=5.140122)
+        listed = self.client.get('/api/clubs/', {'lat': 44.358831, 'lng': 5.140122, 'max_distance': 2}).json()
+        rows = listed['results'] if isinstance(listed, dict) else listed
+        self.assertEqual([(c['source'], c['osm_id']) for c in rows if c['id'] == res.id], [('res', 'res/I262200017')])
+        # Lecture seule : ni l'app ni le dashboard ne les changent.
+        Club.objects.filter(pk=res.pk).update(manager=self.user)
+        self.client.patch(f'/api/clubs/{res.id}/', {'source': 'manual', 'osm_id': 'way/1'}, format='json')
+        res.refresh_from_db()
+        self.assertEqual((res.source, res.osm_id), ('res', 'res/I262200017'))
 
     @patch('app.opendata.run_query', return_value=[{**OSM_PITCH, 'tags': {'leisure': 'pitch', 'sport': 'tennis'}}])
     def test_not_padel(self, _):
@@ -1111,6 +1130,7 @@ class OpenDataFrClubsTests(TestCase):
     """Clubs français absents d'OpenStreetMap : Recensement des équipements sportifs et répertoire Sirene."""
 
     def setUp(self):
+        cache.clear()  # compteurs de la limite de 20 ajouts par minute, d'un test à l'autre
         self.user = User.objects.create_user(username='fr', email='fr@example.com', password='pass12345')
         self.client = APIClient()
         self.client.credentials(HTTP_AUTHORIZATION='Token ' + Token.objects.create(user=self.user).key)

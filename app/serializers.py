@@ -225,9 +225,12 @@ class ClubSerializer(serializers.ModelSerializer):
             'phone', 'email', 'website', 'reservation_link', 'images', 'primary_photo', 'rating',
             'review_count', 'opening_hours', 'amenities', 'price_min', 'price_max',
             'currency', 'is_partner', 'is_draft', 'manager', 'courts', 'distance', 'price_range',
-            'created_at', 'updated_at'
+            'source', 'osm_id', 'created_at', 'updated_at'
         ]
-        read_only_fields = ['id', 'review_count', 'distance', 'price_range', 'primary_photo', 'is_draft', 'created_at', 'updated_at']
+        # source / osm_id : l'app y reconnaît un club enregistré depuis OpenStreetMap, le recensement ou Sirene, et
+        # garde sa fiche riche (créneaux, infos) tant que le club n'est pas géré dans PadelUp.
+        read_only_fields = ['id', 'review_count', 'distance', 'price_range', 'primary_photo', 'is_draft', 'source',
+                            'osm_id', 'created_at', 'updated_at']
 
     def to_representation(self, obj):
         data = super().to_representation(obj)
