@@ -31,6 +31,7 @@ def sub_tx(user=None, days=30, **extra):
 
 
 @override_settings(AUTOBOOK_PRODUCTS=PRODUCTS, AUTOBOOK_FREE=3)
+@override_settings(PADELUP_PLUS=True)
 class AutoBookingPaywallTests(TestCase):
     def setUp(self):
         self.api = APIClient()
@@ -164,6 +165,7 @@ def rtdn(payload):
 
 @override_settings(AUTOBOOK_PRODUCTS=GOOGLE_PRODUCTS, AUTOBOOK_FREE=3, GOOGLE_PLAY_PACKAGES=[ANDROID],
                    GOOGLE_PLAY_RTDN_TOKEN='secret-rtdn')
+@override_settings(PADELUP_PLUS=True)
 class GooglePlayTests(TestCase):
     def setUp(self):
         self.api = APIClient()
@@ -316,6 +318,7 @@ class GooglePlayParsingTests(TestCase):
 
 
 @override_settings(AUTOBOOK_FREE=3)
+@override_settings(PADELUP_PLUS=True)
 class PlusDashboardTests(TestCase):
     URL = '/api/store/admin/plus/'
 
@@ -363,3 +366,20 @@ class PlusDashboardTests(TestCase):
         self.assertEqual(by_user['carl']['status'], 'revoked')
         self.assertTrue(by_user['chef']['is_test'])
         self.assertEqual(len(r.data['recent_uses']), 2)
+
+
+@override_settings(PADELUP_PLUS=False)
+class PlusPausedTests(TestCase):
+    """PadelUp+ en pause : les routes répondent 404 (l'app n'affiche plus l'abonnement et ne bloque rien)."""
+
+    def setUp(self):
+        from django.contrib.auth.models import User
+        from rest_framework.test import APIClient
+        self.client = APIClient()
+        self.client.force_authenticate(User.objects.create_user('libre', password='x'))
+
+    def test_routes_answer_404(self):
+        self.assertEqual(self.client.get('/api/store/autobook/').status_code, 404)
+        self.assertEqual(self.client.post('/api/store/autobook/use/', {'key': 'k1'}, format='json').status_code, 404)
+        self.assertEqual(self.client.post('/api/store/autobook/subscription/', {'signed_transactions': ['x']},
+                                          format='json').status_code, 404)

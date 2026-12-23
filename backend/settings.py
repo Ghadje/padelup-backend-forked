@@ -291,3 +291,7 @@ for _pair in os.environ.get(
         _bundle, _ids = _pair.split('=', 1)
         AUTOBOOK_PRODUCTS[_bundle.strip()] = [p.strip() for p in _ids.split('|') if p.strip()]
 AUTOBOOK_FREE = int(os.environ.get('AUTOBOOK_FREE', '3'))
+# PadelUp+ en pause : l'app est entièrement gratuite. Les routes store/autobook/ répondent 404, ce que l'app (1.0.8 et
+# suivantes) comprend comme « pas d'abonnement » : plus d'écran PadelUp+, réservation auto sans limite, sur iPhone et
+# Android. PADELUP_PLUS=True pour remettre l'abonnement (les notifications Apple et Google restent toujours traitées).
+PADELUP_PLUS = os.environ.get('PADELUP_PLUS', 'False').lower() == 'true'

@@ -28,6 +28,13 @@ from . import apple, google
 from .models import AutoBookingUse, StoreSubscription
 
 
+def _paused():
+    """PadelUp+ en pause (settings.PADELUP_PLUS) : 404, l'app ne montre plus l'abonnement et ne bloque rien."""
+    if settings.PADELUP_PLUS:
+        return None
+    return Response({'error': 'PadelUp+ est en pause : la réservation auto est gratuite.'}, status=status.HTTP_404_NOT_FOUND)
+
+
 def _ms(value):
     return datetime.fromtimestamp(value / 1000, tz=dt_timezone.utc) if value else None
 
@@ -116,6 +123,8 @@ class AutoBookingAccessView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        if (paused := _paused()) is not None:
+            return paused
         return Response(state(request.user, request.query_params.get('bundle')))
 
 
@@ -127,6 +136,8 @@ class AutoBookingSubscriptionView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        if (paused := _paused()) is not None:
+            return paused
         items = request.data.get('signed_transactions')
         if items is None and request.data.get('signed_transaction'):
             items = [request.data.get('signed_transaction')]
@@ -166,6 +177,8 @@ class AutoBookingUseView(APIView):
     permission_classes = [IsAuthenticated]
 
     def post(self, request):
+        if (paused := _paused()) is not None:
+            return paused
         key = str(request.data.get('key') or '').strip()[:200]
         if not key:
             return Response({'error': 'Réservation inconnue.'}, status=status.HTTP_400_BAD_REQUEST)
