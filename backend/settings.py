@@ -91,6 +91,7 @@ INSTALLED_APPS = [
 
     'app',
     'store',
+    'retrofold',
 ]
 
 AUTHENTICATION_BACKENDS = [

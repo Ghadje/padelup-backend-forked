@@ -13,6 +13,7 @@ urlpatterns = [
     path('admin/', admin.site.urls),
     path('api/', include('app.urls')),
     path('api/', include('store.urls')),
+    path('api/', include('retrofold.urls')),
 ]
 
 # Serve media files
